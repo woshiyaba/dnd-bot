@@ -6,14 +6,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
-
-
-class StrEnum(str, Enum):
-    """值即字符串的枚举基类（Python 3.13 自带 enum.StrEnum，这里显式声明以兼容旧逻辑）。"""
-
-    def __str__(self) -> str:  # pragma: no cover - 仅为可读
-        return str(self.value)
+from enum import StrEnum
 
 
 class Ability(StrEnum):
@@ -50,7 +43,7 @@ class DamageType(StrEnum):
 
 
 class Range(StrEnum):
-    """攻击射程，配合区域判断够不够得着。"""
+    """攻击射程，配合距离判断够不够得着。"""
 
     MELEE = "melee"  # 近战
     RANGED = "ranged"  # 远程
@@ -83,52 +76,3 @@ class ConditionType(StrEnum):
     UNCONSCIOUS = "unconscious"  # 昏迷
     BUFF = "buff"  # 通用数值增益
     DEBUFF = "debuff"  # 通用数值减益
-
-
-class Faction(StrEnum):
-    """判胜负用的阵营划分。"""
-
-    PLAYER = "player"  # 玩家
-    ENEMY = "enemy"  # 敌人
-
-
-class CombatPhase(StrEnum):
-    """供调试与前端展示当前处于流程的哪一步。"""
-
-    SETUP = "setup"  # 初始化
-    SURPRISE = "surprise"  # 判突袭
-    INITIATIVE = "initiative"  # 掷先攻
-    IN_TURN = "in_turn"  # 回合中
-    SETTLEMENT = "settlement"  # 结算
-    ENDED = "ended"  # 结束
-
-
-class CombatOutcome(StrEnum):
-    """条件边据此决定走"下一位"还是"结算"。"""
-
-    ONGOING = "ongoing"  # 进行中
-    PLAYERS_WIN = "players_win"  # 玩家胜
-    PLAYERS_LOSE = "players_lose"  # 玩家败
-
-
-class ActionType(StrEnum):
-    """声明行动节点产出的动作种类。"""
-
-    ATTACK = "attack"  # 攻击
-    RULE_ACTION = "rule_action"  # 技能 / 道具 / 任务特性的统一规则行动
-    NATURAL_LANGUAGE = "natural_language"  # 玩家自然语言行动，交真实 DM 映射
-    REJECTED = "rejected"  # DM 无法映射，保持当前回合重新声明
-    MOVE = "move"  # 移动
-    PASS = "pass"  # 放弃
-
-
-class InterruptType(StrEnum):
-    """需要玩家报骰/选择的中断点，见 docs/战斗/03-中断交互协议.md。"""
-
-    ROLL_INITIATIVE = "roll_initiative"  # 掷先攻
-    DECLARE_ACTION = "declare_action"  # 声明行动
-    ATTACK_ROLL = "attack_roll"  # 攻击检定
-    DAMAGE_ROLL = "damage_roll"  # 伤害掷骰
-    SAVING_THROW = "saving_throw"  # 豁免检定
-    ABILITY_CHECK = "ability_check"  # 属性检定
-    EFFECT_ROLL = "effect_roll"  # 统一效果计划中的数值骰

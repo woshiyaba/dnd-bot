@@ -1,11 +1,4 @@
-"""战斗规则结算（纯函数，不碰图状态）。
-
-集中实现 docs/原始数据.md 第 0 节「全局约定」里那条核心判定：
-``d20 + 属性调整值 (+熟练加值，若熟练)`` 对比 ``DC / AC``，达到或超过即成功。
-攻击检定额外处理重击（d20=20 必中且伤害翻倍）与必失（d20=1）。
-
-规则归引擎：这里只做确定性数学，不掷骰（骰值由调用方提供：玩家中断报数 / 引擎自动掷）。
-"""
+"""引擎按服务端骰值、卡面和难度计算攻击、豁免与检定结果。"""
 
 from __future__ import annotations
 
@@ -92,13 +85,3 @@ def ability_check_bonus(
 def check_success(d20: int, bonus: int, dc: int) -> bool:
     """通用检定/豁免：``d20 + 加值 >= DC`` 即成功。"""
     return (d20 + bonus) >= dc
-
-
-def in_reach(actor: Combatant, target: Combatant, is_ranged: bool) -> bool:
-    """区域粒度的射程判断。
-
-    近战：必须同区域；远程：不同区域也可（本版不做最大射程衰减）。
-    """
-    if is_ranged:
-        return True
-    return actor.current_zone == target.current_zone

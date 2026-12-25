@@ -4,23 +4,14 @@ import re
 import threading
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Callable, Mapping
 from urllib.parse import urlparse
 
-from deepagents import create_deep_agent
-from deepagents.backends import FilesystemBackend
-from deepagents.backends.protocol import EditResult, FileUploadResponse, WriteResult
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import MemorySaver
 
 logger = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SKILLS_DIR = PROJECT_ROOT / "skills"
-
-AUTO_SKILLS = object()
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
@@ -32,45 +23,11 @@ class ModelRole(StrEnum):
     """应用内所有可独立选择模型的 LLM 职责。"""
 
     DM_DECISION = "dm_decision"
-    DM_GUIDANCE = "dm_guidance"
-    DM_TRIGGER = "dm_trigger"
     DM_NARRATION = "dm_narration"
-    COMBAT_DECISION = "combat_decision"
-    COMBAT_NARRATION = "combat_narration"
     ACTION_COMPILER = "action_compiler"
-    STORY_INTERVIEW = "story_interview"
-    STORY_PLANNING = "story_planning"
-    STORY_PLANNING_FAST = "story_planning_fast"
-    STORY_AUTHORING = "story_authoring"
-    STORY_REPAIR = "story_repair"
-    STORY_CONTINUITY = "story_continuity"
-    STORY_RECAP = "story_recap"
-    LEGACY_AGENT = "legacy_agent"
 
 
-_ROLE_ENV_NAMES: dict[ModelRole, str] = {
-    ModelRole.DM_DECISION: "DM_DECISION_MODEL",
-    ModelRole.DM_GUIDANCE: "DM_GUIDANCE_MODEL",
-    ModelRole.DM_TRIGGER: "DM_TRIGGER_MODEL",
-    ModelRole.DM_NARRATION: "DM_NARRATION_MODEL",
-    ModelRole.COMBAT_DECISION: "COMBAT_DECISION_MODEL",
-    ModelRole.COMBAT_NARRATION: "COMBAT_NARRATION_MODEL",
-    ModelRole.ACTION_COMPILER: "ACTION_COMPILER_MODEL",
-    ModelRole.STORY_INTERVIEW: "STORY_INTERVIEW_MODEL",
-    ModelRole.STORY_PLANNING: "STORY_PLANNING_MODEL",
-    ModelRole.STORY_PLANNING_FAST: "STORY_PLANNING_FAST_MODEL",
-    ModelRole.STORY_AUTHORING: "STORY_AUTHORING_MODEL",
-    ModelRole.STORY_REPAIR: "STORY_REPAIR_MODEL",
-    ModelRole.STORY_CONTINUITY: "STORY_CONTINUITY_MODEL",
-    ModelRole.STORY_RECAP: "STORY_RECAP_MODEL",
-    ModelRole.LEGACY_AGENT: "LEGACY_AGENT_MODEL",
-}
-_REASONING_ROLES = {
-    ModelRole.STORY_AUTHORING,
-    ModelRole.STORY_REPAIR,
-    ModelRole.STORY_PLANNING,
-    ModelRole.STORY_CONTINUITY,
-}
+_ROLE_ENV_NAMES = {role: f"{role.value.upper()}_MODEL" for role in ModelRole}
 
 
 @dataclass(frozen=True)
@@ -93,7 +50,7 @@ class ModelConfig:
 
 @dataclass
 class ModelRegistry:
-    """启动时构建的模型客户端与职责映射。"""
+    """首次使用时构建的模型客户端与职责映射。"""
 
     providers: dict[str, ProviderConfig]
     models: dict[str, ModelConfig]
@@ -214,19 +171,12 @@ def _parse_role_models(
     environ: Mapping[str, str],
     models: Mapping[str, ModelConfig],
 ) -> dict[ModelRole, str]:
-    reasoning_model = _require_env(environ, "LLM_REASONING_MODEL")
     fast_model = _require_env(environ, "LLM_FAST_MODEL")
-    for env_name, model_name in (
-        ("LLM_REASONING_MODEL", reasoning_model),
-        ("LLM_FAST_MODEL", fast_model),
-    ):
-        if model_name not in models:
-            raise LLMConfigurationError(f"{env_name} 引用了未登记模型 «{model_name}»")
-
+    if fast_model not in models:
+        raise LLMConfigurationError(f"LLM_FAST_MODEL 引用了未登记模型 «{fast_model}»")
     resolved: dict[ModelRole, str] = {}
     for role, env_name in _ROLE_ENV_NAMES.items():
-        default_model = reasoning_model if role in _REASONING_ROLES else fast_model
-        model_name = str(environ.get(env_name) or default_model).strip()
+        model_name = str(environ.get(env_name) or fast_model).strip()
         if model_name not in models:
             raise LLMConfigurationError(f"{env_name} 引用了未登记模型 «{model_name}»")
         resolved[role] = model_name
@@ -289,7 +239,7 @@ def initialize_model_registry() -> ModelRegistry:
 
 
 def get_chat_model(model_name: str) -> ChatOpenAI:
-    """按复合名选择启动时登记的聊天模型。"""
+    """按复合名选择首次使用时登记的聊天模型。"""
     return initialize_model_registry().get_model(model_name)
 
 
@@ -303,80 +253,3 @@ def _reset_model_registry_for_tests() -> None:
     global _registry
     with _registry_lock:
         _registry = None
-
-
-class ReadOnlyFilesystemBackend(FilesystemBackend):
-    """允许读取本地知识库，但拒绝任何写入操作。"""
-
-    def write(self, file_path: str, content: str) -> WriteResult:
-        return WriteResult(
-            error=f"禁止写入文件：{file_path}。请直接返回结果，不要保存到本地文件。"
-        )
-
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        return EditResult(
-            error=f"禁止修改文件：{file_path}。请直接返回结果，不要保存到本地文件。"
-        )
-
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return [
-            FileUploadResponse(path=path, error="permission_denied")
-            for path, _ in files
-        ]
-
-
-def _to_backend_dir(path: Path, root: Path) -> str:
-    relative = path.resolve().relative_to(root.resolve())
-    return f"/{relative.as_posix().strip('/')}/"
-
-
-def _resolve_skill_sources(
-    project_root: Path, skills_dir: Path | None
-) -> list[str] | None:
-    if skills_dir is None or not skills_dir.is_dir():
-        return None
-
-    return [_to_backend_dir(skills_dir, project_root)]
-
-
-def create_app_deep_agent(
-    *,
-    system_prompt: str,
-    model: Any | None = None,
-    model_name: str | None = None,
-    project_root: Path = PROJECT_ROOT,
-    skills_dir: Path | None = DEFAULT_SKILLS_DIR,
-    skills: list[str] | None | object = AUTO_SKILLS,
-    backend: FilesystemBackend | None = None,
-    checkpointer: Any | None = None,
-    **agent_kwargs: Any,
-) -> Any:
-    if model is not None and model_name is not None:
-        raise ValueError("model 与 model_name 不能同时提供")
-    resolved_model = model or get_chat_model(
-        model_name or get_model_name(ModelRole.LEGACY_AGENT)
-    )
-    resolved_backend = backend or FilesystemBackend(
-        root_dir=project_root, virtual_mode=True
-    )
-    resolved_skills = (
-        _resolve_skill_sources(project_root, skills_dir)
-        if skills is AUTO_SKILLS
-        else skills
-    )
-    resolved_checkpointer = checkpointer or MemorySaver()
-
-    return create_deep_agent(
-        model=resolved_model,
-        backend=resolved_backend,
-        skills=resolved_skills,
-        system_prompt=system_prompt,
-        checkpointer=resolved_checkpointer,
-        **agent_kwargs,
-    )

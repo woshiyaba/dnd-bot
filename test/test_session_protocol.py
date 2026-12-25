@@ -1,304 +1,323 @@
-"""多人房间公开会话协议的无模型单元测试。"""
+"""用真实酒馆和时钟步骤测试多人调度，仅在模型边界控制调用时序。"""
 
-from __future__ import annotations
-
-import sys
+import asyncio
+import json
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
+from time import monotonic
 from unittest.mock import patch
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
 from fastapi import HTTPException
 
-from src.combat.dice import roll_virtual_dice
-from src.combat.interrupts import build_combat_view
-from src.model.combatant import Monster, PlayerCharacter
-from src.services.room_service import GameRoom, RoomMember
-from src.services.session_service import session_service
-from src.session.engine import SessionEngine
-from src.story.loader import get_registry
+from src.adventures.snow_tavern import SERVER
+from src.common.utils.llm_util import ModelRole
+from src.dm import agent
+from src.schemas.room import Direction, EnterRoom, SendMessage
+from src.services.game import Game
+from src.services.room_service import Connection, RoomService
+from test.test_room_api import _character
 
 
-class _FakeGraph:
-    def __init__(self, snapshot):
-        self._snapshot = snapshot
-
-    async def aget_state(self, _config):
-        return self._snapshot
-
-
-class _FakeSessionEngine:
-    def __init__(self, current, events=None):
-        self.current = current
-        self.resume_value = None
-        self.events = events
-
-    async def current_payload(self, _room_id):
-        return self.current
-
-    async def submit_stream(self, room_id, resume_value, *, event_sink=None):
-        if self.events is not None:
-            self.events.append("submit")
-        self.resume_value = resume_value
-        return {
-            "status": "awaiting_input",
-            "room_id": room_id,
-            "say": "骰子落定。",
-            "state": {
-                "messages": [{"role": "dm", "content": "骰子落定。"}],
-                "scene": {},
-                "party": {},
-            },
-        }
-
-
-def _member(user_id: str = "user_aria") -> RoomMember:
-    return RoomMember(
-        user_id=user_id,
-        display_name="阿丽娅",
-        character_id="pc_aldous",
-        access_token="token",
-        is_host=True,
-    )
-
-
-def _room(member: RoomMember | None = None) -> GameRoom:
-    player = member or _member()
-    return GameRoom(
-        room_code="ROOM01",
-        campaign_id="whispers_bell_tower",
-        status="playing",
-        members={player.user_id: player},
-    )
-
-
-class SessionPayloadTests(unittest.IsolatedAsyncioTestCase):
-    """验证刷新负载与服务器骰中断协议。"""
-
-    async def test_current_payload_contains_interrupt(self):
-        request = {
-            "interrupt_type": "ability_check",
-            "directed_to": {
-                "combatant_id": "pc_aldous",
-                "user_id": "user_aria",
-            },
-            "prompt": "请掷感知检定",
-            "required_dice": "d20",
-        }
-        snapshot = SimpleNamespace(
-            values={
-                "messages": [],
-                "story_status": "ongoing",
-                "reply_brief": "只供 DM 使用的计划",
-                "scene": {"location": "破钟酒馆", "random_seed": 123},
-                "party": {},
-            },
-            interrupts=(SimpleNamespace(value=request),),
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        service = RoomService()
+        self.addAsyncCleanup(service.shutdown)
+        party = service.create(
+            EnterRoom(display_name="甲", character=_character() | {"goal": "保护证人"})
         )
-        engine = SessionEngine.__new__(SessionEngine)
-        engine._graph = _FakeGraph(snapshot)
-
-        payload = await engine.current_payload("ROOM01")
-        view = session_service.session_view(_room(), _member(), payload)
-
-        self.assertEqual(payload["status"], "interrupted")
-        self.assertEqual(payload["interrupt"], request)
-        self.assertTrue(view.pending_interaction.is_yours)
-        self.assertEqual(view.pending_interaction.required_dice, "d20")
-        self.assertFalse(hasattr(view, "state"))
-
-    async def test_interaction_roll_generates_and_submits_server_d20(self):
-        member = _member()
-        room = _room(member)
-        current = {
-            "status": "interrupted",
-            "room_id": room.room_code,
-            "state": {"messages": [], "scene": {}, "party": {}},
-            "interrupt": {
-                "interrupt_type": "ability_check",
-                "directed_to": {"user_id": member.user_id},
-                "required_dice": "d20",
-            },
-        }
-        fake_engine = _FakeSessionEngine(current)
-        previous_engine = session_service._engine
-        previous_loaded = session_service._canon_loaded
-        session_service._engine = fake_engine
-        session_service._canon_loaded = True
-        try:
-            payload, roll = await session_service.roll_interaction(room, member)
-        finally:
-            session_service._engine = previous_engine
-            session_service._canon_loaded = previous_loaded
-            session_service._room_locks.clear()
-
-        self.assertEqual(payload["status"], "awaiting_input")
-        self.assertEqual(fake_engine.resume_value["source"], "virtual")
-        self.assertGreaterEqual(roll.total, 1)
-        self.assertLessEqual(roll.total, 20)
-
-    async def test_interaction_roll_is_broadcast_before_session_resume(self):
-        member = _member()
-        room = _room(member)
-        current = {
-            "status": "interrupted",
-            "room_id": room.room_code,
-            "state": {"messages": [], "scene": {}, "party": {}},
-            "interrupt": {
-                "interrupt_type": "ability_check",
-                "directed_to": {"user_id": member.user_id},
-                "required_dice": "d20",
-            },
-        }
-        events = []
-        fake_engine = _FakeSessionEngine(current, events)
-        previous_engine = session_service._engine
-        previous_loaded = session_service._canon_loaded
-
-        async def record_broadcast(_room, _roll):
-            events.append("broadcast")
-
-        session_service._engine = fake_engine
-        session_service._canon_loaded = True
-        try:
-            with patch.object(session_service, "broadcast_roll", new=record_broadcast):
-                await session_service.roll_interaction(room, member)
-        finally:
-            session_service._engine = previous_engine
-            session_service._canon_loaded = previous_loaded
-            session_service._room_locks.clear()
-
-        self.assertEqual(events, ["broadcast", "submit"])
-
-    async def test_session_view_only_projects_discovered_clues(self):
-        get_registry().load_all()
-        member = _member()
-        room = GameRoom(
-            room_code="ROOM02",
-            campaign_id="prodigal_return_quest",
-            status="playing",
-            members={member.user_id: member},
+        self.room = service.require_room(party["room"]["room_code"])
+        service.join(self.room, EnterRoom(display_name="乙", character=_character()))
+        self.a, self.b = self.room.members
+        self.room.game = self.game = Game(self.room)
+        self.world = self.game.engine.world
+        self.links = {a: Connection() for a in self.room.members}
+        for aid, link in self.links.items():
+            self.room.members[aid].connections.add(link)
+        self.enterContext(patch.object(agent, "narrate", return_value="窗外飞雪。"))
+        self.enterContext(
+            patch.object(agent, "_ask", return_value={"actions": [{"kind": "wait"}]})
         )
-        payload = {
-            "status": "awaiting_input",
-            "state": {
-                "campaign_id": room.campaign_id,
-                "messages": [],
-                "scene": {},
-                "party": {},
-                "story": {
-                    "current_beat_id": "gate_exploration",
-                    "discovered_clues": [
-                        "clue_corpse_note",
-                        "clue_elder_weakness",
-                    ],
-                },
-            },
-        }
 
-        view = session_service.session_view(room, member, payload)
-        serialized = view.model_dump_json()
+    def connect(self, aid, online: bool):
+        links = self.room.members[aid].connections
+        if online:
+            links.add(self.links[aid])
+        else:
+            links.remove(self.links[aid])
+        self.game.connections_changed()
 
-        self.assertEqual(
-            [clue.id for clue in view.clues],
-            ["clue_corpse_note", "clue_elder_weakness"],
-        )
-        self.assertIn("黑风宗密信", view.clues[0].text)
-        self.assertNotIn("寒冰浮雕", serialized)
+    async def test_locked_step_does_not_hold_room_while_thinking(self):
+        responding = asyncio.Event()
+        decision = asyncio.Event()
 
+        async def ask(role, _, facts):
+            self.assertEqual(role, ModelRole.ACTION_COMPILER)
+            self.assertNotIn("刺客", json.dumps(facts, ensure_ascii=False))
+            self.assertNotIn("access_token", json.dumps(facts))
+            responding.set()
+            await decision.wait()
+            return {
+                "actions": [
+                    {"kind": "take", "item_id": "i03", "quantity": 1},
+                    {
+                        "kind": "give",
+                        "item_id": "i03",
+                        "quantity": 1,
+                        "target_id": self.b,
+                    },
+                ]
+            }
 
-class ResumeValidationTests(unittest.TestCase):
-    """验证行动选择和目标用户边界。"""
-
-    def test_action_must_be_present_in_options(self):
-        options = {
-            "attack": [
-                {
-                    "attack_name": "长剑",
-                    "targets": [{"id": "goblin", "name": "哥布林"}],
-                }
-            ]
-        }
-        accepted = session_service.validate_action_resume(
-            options,
-            {
-                "action_type": "attack",
-                "attack_name": "长剑",
-                "target_id": "goblin",
-            },
-        )
-        self.assertEqual(accepted["target_id"], "goblin")
-
-        with self.assertRaises(HTTPException):
-            session_service.validate_action_resume(
-                options,
-                {
-                    "action_type": "attack",
-                    "attack_name": "长剑",
-                    "target_id": "dragon",
-                },
+        with patch.object(agent, "_ask", side_effect=ask) as model:
+            request = SendMessage(command_id="m1", content="拿酒杯递给乙")
+            first = self.game.message(self.a, request)
+            self.assertEqual(self.game.message(self.a, request), first)
+            await asyncio.wait_for(responding.wait(), 1)
+            self.assertTrue(self.game.view(self.a)["thinking"])
+            self.assertFalse(self.game.view(self.b)["thinking"])
+            self.game.move(
+                self.b,
+                self.links[self.b],
+                Direction(type="move", direction="down", seq=1),
             )
+            self.assertEqual(self.world.actors[self.b].pos, (9, 8))
+            self.assertTrue(self.game._advance(1.0))
+            decision.set()
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.game._frame(monotonic(), 0)
+            self.assertEqual(self.world.items["i03"].location, self.a)
+            self.assertEqual(model.await_count, 1)
+            results = []
+            while not self.links[self.a].outbox.empty():
+                event = self.links[self.a].outbox.get_nowait()
+                if event["type"] == "action_result":
+                    results.append(event["payload"]["status"])
+            self.assertEqual(results, ["resolved", "rejected"])
 
-    def test_only_directed_user_can_resume(self):
-        payload = {
-            "status": "interrupted",
-            "interrupt": {"directed_to": {"user_id": "user_aria"}},
-        }
-        with self.assertRaises(HTTPException) as raised:
-            session_service.require_pending_interrupt(payload, _member("user_other"))
-        self.assertEqual(raised.exception.status_code, 403)
+    async def test_second_disconnect_cannot_revive_old_choice(self):
+        first, second = asyncio.Event(), asyncio.Event()
+        count = 0
 
-
-class VirtualDiceTests(unittest.TestCase):
-    """验证服务器骰表达式和公开战况摘要。"""
-
-    def test_virtual_d20_is_in_range(self):
-        for _ in range(100):
-            roll = roll_virtual_dice("d20")
-            self.assertGreaterEqual(roll.total, 1)
-            self.assertLessEqual(roll.total, 20)
-
-    def test_critical_damage_doubles_dice_not_modifier(self):
-        roll = roll_virtual_dice("1d8+4", crit=True)
-        self.assertEqual(roll.count, 2)
-        self.assertEqual(len(roll.rolls), 2)
-        self.assertEqual(roll.modifier, 4)
-        self.assertEqual(roll.total, sum(roll.rolls) + 4)
-
-    def test_combat_view_only_contains_public_fields(self):
-        player = PlayerCharacter.from_card(
-            {
-                "id": "pc_aria",
-                "name": "艾莉亚",
-                "current_hp": 20,
-                "max_hp": 30,
+        async def ask(role, _, facts):
+            nonlocal count
+            self.assertEqual(role, ModelRole.DM_DECISION)
+            self.assertEqual(facts["人物目标"], "保护证人")
+            count += 1
+            await (first if count == 1 else second).wait()
+            return {
+                "actions": [
+                    {
+                        "kind": "give",
+                        "item_id": "i07",
+                        "quantity": 1,
+                        "target_id": self.b,
+                    }
+                ]
             }
-        )
-        enemy = Monster.from_card(
-            {
-                "id": "goblin",
-                "name": "哥布林",
-                "current_hp": 7,
-                "max_hp": 7,
-            }
-        )
-        view = build_combat_view(
-            {
-                "combatants": {player.id: player, enemy.id: enemy},
-                "initiative_order": [player.id, enemy.id],
-                "current_index": 0,
-                "current_round": 2,
-            }
-        )
-        self.assertEqual(view["round"], 2)
-        self.assertEqual(view["current_actor_id"], player.id)
-        self.assertEqual(len(view["combatants"]), 2)
-        self.assertNotIn("controller", view["combatants"][0])
 
+        self.world.items["i07"].location = self.a
+        with patch.object(agent, "_ask", side_effect=ask):
+            self.connect(self.a, False)
+            await asyncio.sleep(0)
+            self.connect(self.a, True)
+            self.connect(self.a, False)
+            await asyncio.sleep(0)
+            first.set()
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.assertEqual(self.world.items["i07"].location, self.a)
+            second.set()
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.connect(self.a, True)
+            self.assertEqual(self.world.items["i07"].location, self.b)
+            log = [e["text"] for e in self.game.view(self.a)["events"]]
+            self.assertEqual(sum("交给了乙" in line for line in log), 1)
+            self.assertIn("重新接管", log[-1])
 
-if __name__ == "__main__":
-    unittest.main()
+    async def test_dice_transfer_and_all_offline_freeze(self):
+        action = {"kind": "search", "target_id": "i03", "command_id": "search1"}
+        result = self.game.act(self.a, action)
+        self.assertEqual(result["status"], "roll_required")
+        rid = self.game.view(self.a)["roll"]["roll_request_id"]
+        self.assertIsNone(self.game.view(self.b)["roll"])
+        self.assertEqual(self.game.roll(self.b, rid)["status"], "rejected")
+        with patch.object(agent, "_ask", return_value={"actions": [{"kind": "wait"}]}):
+            self.connect(self.a, False)
+            self.connect(self.b, False)
+            self.assertFalse(self.room.online)
+            self.assertFalse(self.game.decisions)
+            self.assertIsNone(self.game.ticker)
+            self.connect(self.b, True)
+            self.game._frame(monotonic(), 0)
+            self.connect(self.a, True)
+            self.assertIsNone(self.game.view(self.a)["roll"])
+            before = self.game.view(self.a)["events"]
+            old = self.game.roll(self.a, rid)
+            self.assertEqual(old["dice"]["roll_request_id"], rid)
+            self.assertEqual(before, self.game.view(self.a)["events"])
+
+    async def test_model_error_must_be_retried_by_owner_without_spending(self):
+        command = SendMessage(command_id="m1", content="把酒杯收起来")
+        with patch.object(
+            agent,
+            "_ask",
+            side_effect=[
+                {"actions": [{"kind": "take", "item_id": "i03", "damage": 10}]},
+                {"actions": [{"kind": "take", "item_id": "i03", "quantity": 1}]},
+            ],
+        ):
+            rid = self.game.message(self.a, command)
+            await asyncio.sleep(0)
+            self.assertEqual(self.game.view(self.b)["ai_errors"], [])
+            self.assertEqual(self.game.view(self.a)["ai_errors"][0]["request_id"], rid)
+            self.assertEqual(self.world.items["i03"].location, (8, 6))
+            with self.assertRaises(HTTPException):
+                self.game.retry(self.b, rid)
+            self.game.retry(self.a, rid)
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.assertEqual(self.game.view(self.a)["ai_errors"], [])
+            self.assertEqual(self.world.items["i03"].location, self.a)
+
+    async def test_interrupted_npc_does_not_retry_or_reveal_its_plan(self):
+        self.world.notify(SERVER, "准备酒水")
+        with patch.object(
+            agent,
+            "_ask",
+            side_effect=[
+                {"actions": [{"kind": "take", "item_id": "i03", "quantity": 1}]},
+                {"actions": [{"kind": "wait"}]},
+            ],
+        ) as model:
+            self.game._schedule()
+            await asyncio.sleep(0)
+            self.game.act(
+                self.a,
+                {"kind": "take", "item_id": "i03", "quantity": 1, "command_id": "抢杯"},
+            )
+            for _ in range(3):
+                self.game._frame(monotonic(), 0)
+                await asyncio.sleep(0)
+            self.assertEqual(model.await_count, 1)
+            error = self.game.view(self.b)["ai_errors"][0]
+            self.assertNotIn("刺客", error["message"])
+            self.game.retry(self.b, error["request_id"])
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.assertEqual(model.await_count, 2)
+            self.assertEqual(self.game.view(self.a)["ai_errors"], [])
+
+    async def test_clock_when_only_online_player_is_down_and_when_busy(self):
+        self.connect(self.b, False)
+        self.game.act(
+            self.a, {"kind": "search", "target_id": "i03", "command_id": "s1"}
+        )
+        self.assertFalse(self.game._advance(2))
+        self.world.actors[self.a].card.take_damage(100)
+        self.assertTrue(self.game._advance(2))
+        self.assertEqual(self.world.elapsed, 2)
+
+    async def test_finish_drops_queued_choice(self):
+        with patch.object(
+            agent,
+            "_ask",
+            return_value={
+                "actions": [{"kind": "take", "item_id": "i03", "quantity": 1}]
+            },
+        ):
+            self.game.message(self.a, SendMessage(command_id="m1", content="拿杯"))
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 720)
+            self.assertEqual(self.room.phase, "finished")
+            self.assertFalse(self.game.decisions)
+            self.assertEqual(self.world.items["i03"].location, (8, 6))
+
+    async def test_automatic_reply_cannot_start_an_endless_chat(self):
+        from src.adventures.snow_tavern import MERCHANT
+
+        self.world.notify(SERVER, "开口交谈")
+        with patch.object(
+            agent,
+            "_ask",
+            side_effect=[
+                {
+                    "actions": [
+                        {"kind": "say", "target_id": MERCHANT, "text": "杯子还要吗？"}
+                    ]
+                },
+                {"actions": [{"kind": "say", "target_id": SERVER, "text": "不用了。"}]},
+            ],
+        ) as model:
+            for _ in range(6):
+                self.game._frame(monotonic(), 0)
+                await asyncio.sleep(0)
+            self.assertEqual(model.await_count, 2)
+            self.assertNotIn(SERVER, self.world.wake)
+            self.assertTrue(
+                any("不用了" in e["text"] for e in self.world.actors[SERVER].events)
+            )
+            self.world.notify(SERVER, "撤离的时机")
+            self.world.notify(SERVER, "又有人说话了", MERCHANT)
+            self.assertEqual(self.world.wake[SERVER].reason, "撤离的时机")
+            self.assertIsNone(self.world.wake[SERVER].source)
+
+    async def test_free_combat_decision_stops_on_same_turn_until_explicit_retry(self):
+        self.world.actors[SERVER].pos = (8, 8)
+        self.world.actors[SERVER].card.initiative_bonus = 100
+        attack = next(
+            a.copy()
+            for a in self.game.view(self.a)["actions"]
+            if a["kind"] == "attack" and a["target_id"] == SERVER
+        )
+        del attack["label"]
+        self.game.act(self.a, attack | {"command_id": "battle"})
+        self.assertEqual(self.world.encounter.current, SERVER)
+        turn = self.game.engine.turn
+        with patch.object(
+            agent,
+            "_ask",
+            side_effect=[
+                {"actions": [{"kind": "look"}]},
+                {"actions": [{"kind": "end_turn"}]},
+            ],
+        ) as model:
+            for _ in range(4):
+                self.game._frame(monotonic(), 0)
+                await asyncio.sleep(0)
+            self.assertEqual(model.await_count, 1)
+            self.assertEqual(turn, self.game.engine.turn)
+            err = self.game.view(self.a)["ai_errors"][0]
+            self.assertIn("免费行动", err["message"])
+            self.game.retry(self.a, err["request_id"])
+            await asyncio.sleep(0)
+            self.game._frame(monotonic(), 0)
+            self.assertNotEqual(turn, self.game.engine.turn)
+
+    async def test_only_motion_is_compact_and_reconnect_is_full(self):
+        self.world.actors[self.b].pos = (5, 9)
+        link = self.links[self.a]
+        self.room.publish()
+        first = link.outbox.get_nowait()
+        self.assertEqual(first["type"], "world_view")
+        self.assertTrue(self.game.engine.move(self.b, "down"))
+        self.room.publish()
+        motion = link.outbox.get_nowait()
+        self.assertEqual(motion["type"], "position_frame")
+        self.assertNotIn("card", motion["payload"])
+        self.assertIn({"id": self.b, "x": 5, "y": 10}, motion["payload"]["positions"])
+        self.world.actors[self.b].card.take_damage(1)
+        self.room.publish()
+        self.assertEqual(link.outbox.get_nowait()["type"], "world_view")
+        self.world.actors[self.b].pos = (19, 11)
+        self.room.publish()
+        update = link.outbox.get_nowait()
+        self.assertEqual(update["type"], "world_view")
+        self.assertNotIn(self.b, [a["id"] for a in update["payload"]["actors"]])
+        self.assertTrue(self.game.engine.move(self.b, "right"))
+        self.room.publish()
+        self.assertTrue(link.outbox.empty())
+        new = Connection()
+        self.room.members[self.a].connections.add(new)
+        self.room.publish()
+        self.assertEqual(new.outbox.get_nowait()["type"], "world_view")

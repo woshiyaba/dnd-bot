@@ -2,7 +2,7 @@
 
 本模块只描述可持久化的领域数据，不依赖 LangGraph、DM 或战斗执行器。
 ``ActionDefinition`` 是作者/技能目录给引擎的能力边界；LLM 只能在这个边界内
-把玩家选择编译成 ``ActionPlan``，不能自由创造机械效果。
+从已登记的效果中选择，不能自由创造机械效果。
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ COMBAT_EFFECT_KINDS = {
     "remove_condition",
     "modify_ac",
     "modify_attack_bonus",
-    "move_zone",
     "revive",
 }
 WORLD_EFFECT_KINDS = {
@@ -39,13 +38,18 @@ WORLD_EFFECT_KINDS = {
     "add_condition",
     "remove_condition",
     "revive",
-    "set_flag",
-    "grant_item",
-    "remove_item",
-    "discover_clue",
-    "move_location",
-    "transition_beat",
 }
+TAVERN_EFFECTS = {
+    "surrender",
+    "disarm",
+    "call_help",
+    "leave_scene",
+    "cure_poison",
+    "persuade",
+    "discover_clue",
+}
+COMBAT_EFFECT_KINDS.update(TAVERN_EFFECTS)
+WORLD_EFFECT_KINDS.update(TAVERN_EFFECTS)
 TARGET_MODES = {"selected_each", "selected_one", "actor", "none"}
 
 
@@ -70,7 +74,7 @@ class ActionDefinition:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ActionDefinition":
-        """从 Canon 或运行时目录字典构造并校验定义。"""
+        """从 场景定义 或运行时目录字典构造并校验定义。"""
         definition = cls(
             id=str(data.get("id") or "").strip(),
             name=str(data.get("name") or data.get("label") or "").strip(),
@@ -87,7 +91,7 @@ class ActionDefinition:
         return definition
 
     def validate(self) -> None:
-        """校验定义的结构边界；非法 Canon 在加载时立即失败。"""
+        """校验定义的结构边界；非法 场景定义 在加载时立即失败。"""
         if not self.id or not self.name:
             raise ValueError("规则行动必须提供 id 与 name")
         if self.source_kind not in ACTION_SOURCE_KINDS:

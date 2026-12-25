@@ -11,9 +11,7 @@ from src.character.progression import (
     level_for_experience,
 )
 from src.character.skills import spell_unlock_character_level, unlocked_spell_ids
-from src.combat.nodes import settle
 from src.model.combatant import PlayerCharacter
-from src.model.enums import CombatOutcome
 
 BASE = {
     "strength": 15,
@@ -144,31 +142,3 @@ class ProgressionTests(unittest.TestCase):
         grant_experience(character, 300)
         self.assertEqual(character.current_hp, 0)
         self.assertFalse(character.is_alive)
-
-    def test_combat_settlement_awards_configured_experience_once_per_character(self):
-        character = PlayerCharacter.from_card(
-            build_character_card(
-                character_id="pc_reward",
-                name="获奖角色",
-                race_id="human",
-                class_id="paladin",
-                base_abilities=BASE,
-            )
-        )
-        result = settle(
-            {
-                "combatants": {character.id: character},
-                "outcome": CombatOutcome.PLAYERS_WIN,
-                "scene_context": {"xp_reward": 300, "loot_table": []},
-                "combat_log": [],
-            }
-        )
-        self.assertEqual(character.experience, 300)
-        self.assertEqual(character.level, 2)
-        growth = result["scene_context"]["growth"][character.id]
-        self.assertEqual(growth["experience_gained"], 300)
-        self.assertEqual(result["scene_context"]["writeback"][character.id]["level"], 2)
-
-
-if __name__ == "__main__":
-    unittest.main()

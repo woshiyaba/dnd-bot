@@ -1,341 +1,284 @@
-"""战斗全流程冒烟测试（可直接运行的驱动脚本）。
+"""同一世界中的战斗、掷骰和交接，不启动模型或网络。"""
 
-把 `CombatEngine` 当真实战斗一样从头跑到尾，演示并验证整条流程：
+import unittest
 
-    enter_combat → judge_surprise → roll_initiative → next_turn
-    → declare_action → resolve_action → narrate → check_end ... → settle
-
-驱动方式（对应 docs/战斗/03-中断交互协议.md 第 5 节）：
-
-    start_combat → {status: interrupted, interrupt: 请求}  # 跑到第一个玩家中断点
-    submit(resume)   → 下一个中断点 / {status: finished}    # 玩家报骰/选择后恢复
-
-本脚本用一个「自动玩家」(`auto_respond`) 替前端回报骰子与行动，并打印一条可读的
-全程轨迹（先攻、每回合声明、命中/伤害、DM 叙述、最终结算）。
-
-运行方式（仓库根目录）::
-
-    uv run python test/test_combat_flow.py        # 直接看全程轨迹
-    uv run python -m pytest test/test_combat_flow.py   # 当冒烟用例跑（无需 pytest-asyncio）
-
-战斗子图自带 MemorySaver，但 DM 判定与叙述仍需要真实模型配置。
-`random_seed` 只保证怪物与环境规则骰可复现，不替代真实 DM。
-"""
-
-from __future__ import annotations
-
-import asyncio
-import sys
-from pathlib import Path
-
-# Windows 控制台默认 GBK，叙述里的中文/符号需用 UTF-8 输出，否则 print 直接抛 UnicodeEncodeError
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:  # 某些环境的 stdout 不支持 reconfigure，忽略即可
-    pass
-
-# 允许「直接运行该文件」时也能 import 到 src（把仓库根目录加进 sys.path）
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from src.combat.engine import CombatEngine  # noqa: E402
-from src.model.enums import InterruptType  # noqa: E402
+from src.character.skills import learned_skills_for_class
+from src.combat.dice import Dice, RollResult, parse_dice
+from src.combat.encounter import choices, end_turn, reconcile, resolve
+from src.model.attack import Attack
+from src.model.combatant import NPC, PlayerCharacter
+from src.model.effects import Condition
+from src.model.enums import ConditionType, Range
+from src.world.state import Actor, Prop, World
 
 
-# ---------------------------------------------------------------------------
-# 场景：1 名玩家 + 1 名 NPC 盟友  vs  2 只哥布林
-# ---------------------------------------------------------------------------
-def build_scene() -> dict:
-    """构造一份用于全流程测试的场景上下文（卡面均为英文键）。
-
-    - `random_seed` 固定 → 怪物/环境骰子可复现，整场回放一致。
-    - `surprised` 把 goblin_2 列为被突袭，用来走「首轮跳过」分支。
-    - 玩家攻防偏强、哥布林偏弱，保证这局能在数回合内分出胜负、跑到 settle。
-    """
-    return {
-        "random_seed": 20260626,  # 固定随机种子，结果可复现
-        "dm_mode": "llm",
-        "surprised": ["goblin_2"],  # 被突袭名单：测「首轮跳过」分支
-        "loot_table": [  # 胜利战利品：在 settle 节点发放
-            {"item_id": "item_gold", "quantity": 50},
-            {"item_id": "item_healing_potion", "quantity": 1},
+def tavern(class_id="cleric", level=1) -> World:
+    hero = PlayerCharacter(
+        id="a",
+        name="艾琳",
+        class_id=class_id,
+        level=level,
+        wisdom=16,
+        skills=learned_skills_for_class(class_id, level),
+        current_hp=15,
+        max_hp=20,
+        speed="25ft",
+        initiative_bonus=30,
+        attacks=[
+            Attack("短剑", 4, "1d6+2"),
+            Attack("轻弩", 3, "1d8", attack_range=Range.RANGED),
         ],
-        "combatants": [
-            {
-                "type": "player",  # 玩家角色：先攻/攻击靠中断报骰
-                "controller": "user_aria",  # 操控者 user_id：中断据此推给该玩家
-                "card": {
-                    "id": "pc_aria",
-                    "name": "艾莉亚",
-                    "strength": 16,
-                    "dexterity": 16,
-                    "constitution": 14,
-                    "intelligence": 10,
-                    "wisdom": 12,
-                    "charisma": 13,
-                    "max_hp": 30,
-                    "ac": 16,
-                    "level": 3,
-                    "race": "人类",
-                    "char_class": "战士",
-                    "save_proficiencies": ["strength", "constitution"],
-                    "attacks": [
-                        {
-                            "name": "长剑",
-                            "attack_bonus": 6,
-                            "damage_dice": "1d8+4",
-                            "damage_type": "slashing",
-                            "range": "melee",
-                        },
-                    ],
-                    "skills": [
-                        {
-                            "skill_id": "skill_second_wind",
-                            "charges": 1,
-                            "cooldown_left": 0,
-                        },
-                    ],
-                    "inventory": [
-                        {"item_id": "item_healing_potion", "quantity": 1},
-                    ],
-                },
-            },
-            {
-                "type": "npc",  # NPC 盟友：玩家阵营，但由 DM(引擎) 自动掷骰
-                "card": {
-                    "id": "npc_bron",
-                    "name": "布隆",
-                    "strength": 15,
-                    "dexterity": 12,
-                    "constitution": 14,
-                    "max_hp": 24,
-                    "ac": 15,
-                    "level": 2,
-                    "char_class": "牧师",
-                    "attacks": [
-                        {
-                            "name": "战锤",
-                            "attack_bonus": 5,
-                            "damage_dice": "1d8+3",
-                            "damage_type": "bludgeoning",
-                            "range": "melee",
-                        },
-                    ],
-                },
-            },
-            {
-                "type": "monster",  # 怪物：默认敌人阵营、DM 操控、引擎自动掷骰
-                "card": {
-                    "id": "goblin_1",
-                    "name": "哥布林·斥候",
-                    "dexterity": 14,
-                    "max_hp": 12,
-                    "ac": 13,
-                    "initiative_bonus": 2,
-                    "attacks": [
-                        {
-                            "name": "弯刀",
-                            "attack_bonus": 4,
-                            "damage_dice": "1d6+2",
-                            "damage_type": "slashing",
-                            "range": "melee",
-                        },
-                    ],
-                },
-            },
-            {
-                "type": "monster",
-                "card": {
-                    "id": "goblin_2",
-                    "name": "哥布林·弓手",
-                    "dexterity": 14,
-                    "max_hp": 10,
-                    "ac": 13,
-                    "initiative_bonus": 2,
-                    "attacks": [
-                        {
-                            "name": "短弓",
-                            "attack_bonus": 4,
-                            "damage_dice": "1d6+2",
-                            "damage_type": "piercing",
-                            "range": "ranged",
-                        },
-                    ],
-                },
-            },
-        ],
-    }
-
-
-# ---------------------------------------------------------------------------
-# 自动玩家：替前端回报每一个中断
-# ---------------------------------------------------------------------------
-def auto_respond(interrupt: dict) -> dict:
-    """根据中断请求构造一份「恢复值」(Command(resume=...) 的载荷)。
-
-    只有 `is_player_controlled` 的参战者才会产生中断；这里按中断类型回报：
-    - 掷先攻 / 攻击检定 / 豁免 / 属性检定：报一个原始 d20（引擎自己加各种加值）；
-    - 声明行动：从引擎给的合法选项里挑一个攻击目标（够不着就移动，没敌人就放弃）；
-    - 伤害掷骰（重击）：留空，交引擎按「骰数翻倍」自动掷（保持可复现）。
-    """
-    kind = interrupt.get("interrupt_type")
-    who = interrupt.get("directed_to", {})
-    print(
-        f"    >> 中断[{kind}] 面向 combatant={who.get('combatant_id')} user={who.get('user_id')}"
     )
-    print(f"      提示：{interrupt.get('prompt')}")
-
-    if kind == InterruptType.DECLARE_ACTION.value:
-        return _decide_player_action(interrupt.get("options") or {})
-
-    if kind == InterruptType.DAMAGE_ROLL.value:
-        # 重击补掷：不自报，交引擎按规则翻倍掷骰
-        return {}
-
-    # 其余皆为「报一个 d20 原始值」的中断：先攻 / 攻击检定 / 豁免 / 属性检定
-    # 报较高的值，保证玩家这边大多命中、推动战斗收尾（信任边界：加值一律引擎算）。
-    return {"d20": 18}
-
-
-def _decide_player_action(options: dict) -> dict:
-    """从合法选项里挑玩家这一回合的行动（简单策略：能打就打）。
-
-    想测其它行动分支，把返回改成：
-    - 技能：{"action_type": "rule_action", "action_id": "skill.skill_second_wind", "target_ids": ["pc_aria"]}
-    - 物品：{"action_type": "rule_action", "action_id": "apply_frost_talisman", "target_ids": ["vermillion_serpent"]}
-    - 自然语言：{"action_type": "natural_language", "description": "我使用寒冰符箓封住敌人的鳞片"}
-    - 移动：{"action_type": "move", "target_zone": "后排"}
-    """
-    print(
-        f"      可选行动：攻击={_attack_summary(options.get('attack'))} "
-        f"技能={options.get('skill')} 道具={options.get('item')} 移动={options.get('move')}"
+    waiter = NPC(
+        id="b",
+        name="侍者",
+        max_hp=20,
+        current_hp=20,
+        attacks=[Attack("匕首", 3, "1d4+1")],
+    )
+    return World(
+        tiles=("..............",) * 5,
+        props={},
+        actors={"a": Actor(hero, (1, 1), "调查"), "b": Actor(waiter, (2, 1), "离开")},
+        items={},
+        dice=Dice(7),
     )
 
-    for weapon in options.get("attack", []):
-        targets = weapon.get("targets") or []
-        if targets:
-            target = targets[0]
-            print(f"      -> 决定：用「{weapon['attack_name']}」攻击 {target['name']}")
-            return {
-                "action_type": "attack",
-                "attack_name": weapon["attack_name"],
-                "target_id": target["id"],
-            }
 
-    # 没有够得着的敌人：能移动就挪过去，否则放弃这一回合
-    moves = options.get("move") or []
-    if moves:
-        print(f"      -> 决定：移动到 {moves[0]['target_zone']}")
-        return {"action_type": "move", "target_zone": moves[0]["target_zone"]}
-
-    print("      -> 决定：放弃行动")
-    return {"action_type": "pass"}
+def command(w: World, action_id="weapon.0", target="b", actor="a"):
+    return next(
+        c
+        for c in choices(w, actor)
+        if c["action_id"] == action_id and c["target_id"] == target
+    )
 
 
-def _attack_summary(attack_options: list | None) -> str:
-    """把攻击选项压成一行可读串，便于打印。"""
-    parts = []
-    for weapon in attack_options or []:
-        names = "/".join(t["name"] for t in weapon.get("targets", [])) or "无目标"
-        parts.append(f"{weapon['attack_name']}->[{names}]")
-    return "，".join(parts) or "无"
+def execute(w, cmd, *rolls, actor="a"):
+    """模拟已验证的骰子请求，记录引擎要求的投掷者与公式。"""
+    flow = resolve(w, actor, cmd)
+    requests = []
+    result = None
+    values = iter(rolls)
+    while True:
+        try:
+            roller, _, formula = flow.send(result)
+        except StopIteration as finished:
+            if list(values):
+                raise AssertionError("多余的掷骰")
+            return requests, finished.value
+        requests.append((roller, formula))
+        count, sides, modifier = parse_dice(formula)
+        dice = [next(values) for _ in range(count)]
+        if not all(1 <= face <= sides for face in dice):
+            raise AssertionError("非法骰值")
+        result = RollResult(formula, count, dice, modifier, sum(dice) + modifier)
 
 
-# ---------------------------------------------------------------------------
-# 驱动：从开局一路 submit 到结束
-# ---------------------------------------------------------------------------
-async def run_full_flow(max_steps: int = 200) -> dict:
-    """跑完一整场战斗并返回最终统一负载（status=finished）。
-
-    `max_steps` 是死循环兜底：正常这局远用不到，纯粹防止意外卡死。
-    """
-    engine = CombatEngine()
-    room_id = "smoke_room"
-
-    print("=" * 64)
-    print("开始战斗：start_combat")
-    print("=" * 64)
-    payload = await engine.start_combat(room_id, build_scene())
-
-    steps = 0
-    while payload.get("status") == "interrupted":
-        steps += 1
-        if steps > max_steps:
-            raise AssertionError(f"超过 {max_steps} 步仍未结束，疑似死循环")
-        resume = auto_respond(payload["interrupt"])
-        payload = await engine.submit(room_id, resume)
-
-    return payload
-
-
-def _print_combat_log(state: dict) -> None:
-    """把全场日志逐条打印成可读轨迹（攻击/伤害/叙述/结算等）。"""
-    print("\n" + "=" * 64)
-    print("全场战斗日志（combat_log）")
-    print("=" * 64)
-    for entry in state.get("combat_log", []):
-        rnd = entry.get("round")
-        prefix = f"[R{rnd}]" if rnd is not None else "[--]"
-        event = entry.get("event")
-        if event == "narration":
-            print(f"{prefix} [叙述] {entry.get('text')}")
-        else:
-            # 其余结构化事件原样打印关键字段
-            shown = {k: v for k, v in entry.items() if k not in ("round",)}
-            print(f"{prefix} [事件] {shown}")
-
-
-def _print_final_state(state: dict) -> None:
-    """打印最终参战者血量与结算写回。"""
-    print("\n" + "=" * 64)
-    print("最终战况")
-    print("=" * 64)
-    for cid, c in state.get("combatants", {}).items():
-        flag = "存活" if c.is_alive else "倒下"
-        print(
-            f"  {c.name:<10}({cid}) HP={c.current_hp}/{c.max_hp} 阵营={c.faction.value} [{flag}]"
+class EncounterTests(unittest.TestCase):
+    def test_first_attack_rolls_only_initiative_and_rechecks_position(self):
+        w = tavern()
+        positions = [actor.pos for actor in w.actors.values()]
+        attack = command(w)
+        self.assertEqual(execute(w, attack), ([], (0, True)))
+        self.assertEqual([a.pos for a in w.actors.values()], positions)
+        self.assertEqual(w.actors["b"].card.current_hp, 20)
+        self.assertEqual(
+            (w.encounter.current, w.encounter.moves, w.encounter.actions), ("a", 5, 1)
         )
+        self.assertEqual(choices(w, "b"), [])
+        w.actors["b"].pos = (7, 1)
+        with self.assertRaises(ValueError):
+            execute(w, attack)
+        bow = command(w, "weapon.1")
+        w.props["gate"] = Prop("gate", "门", "door", (3, 1), "木门")
+        with self.assertRaises(ValueError):
+            execute(w, bow)
+        w.props["gate"].open = True
+        w.actors["b"].pos = (8, 1)
+        with self.assertRaises(ValueError):
+            execute(w, bow)
+        self.assertEqual(w.encounter.actions, 1)
+        w.actors["b"].pos = (7, 1)
+        requests, done = execute(w, bow, 20, 6, 8)
+        self.assertEqual(requests, [("a", "1d20+3"), ("a", "2d8")])
+        self.assertEqual(done, (0, True))
+        self.assertEqual(w.actors["b"].card.current_hp, 6)
+        self.assertEqual(w.encounter.actions, 0)
 
-    scene = state.get("scene_context", {}) or {}
-    print(f"\n  战利品 granted_loot = {scene.get('granted_loot')}")
-    print(f"  写回 writeback = {scene.get('writeback')}")
+    def test_attack_budget_fumble_critical_and_termination(self):
+        w = tavern("paladin", 5)
+        attack = command(w)
+        execute(w, attack)
+        requests, done = execute(w, attack, 1)
+        self.assertEqual(requests, [("a", "1d20+4")])
+        self.assertEqual(done, (0, False))
+        self.assertEqual((w.encounter.actions, w.encounter.extra_attacks), (0, 1))
+        self.assertEqual({c["kind"] for c in choices(w, "a")}, {"attack"})
+        requests, _ = execute(w, attack, 20, 2, 4)
+        self.assertEqual(requests[-1], ("a", "2d6+2"))
+        self.assertEqual(w.actors["b"].card.current_hp, 12)
+        self.assertEqual(choices(w, "a"), [])
+        turn = w.encounter.turn_id
+        self.assertEqual(end_turn(w), 0)
+        self.assertEqual(w.encounter.current, "b")
+        self.assertNotEqual(w.encounter.turn_id, turn)
+        execute(w, command(w, target="a", actor="b"), 15, 2, actor="b")
+        self.assertEqual(w.actors["a"].card.current_hp, 12)
+        self.assertEqual(end_turn(w), 1)
+        self.assertEqual(w.encounter.round, 2)
+        w.actors["b"].restrained = True
+        reconcile(w)
+        self.assertIsNone(w.encounter)
 
+    def test_turn_change_between_rolls_invalidates_action(self):
+        w = tavern()
+        attack = command(w)
+        execute(w, attack)
+        flow = resolve(w, "a", attack)
+        next(flow)
+        flow.send(RollResult("1d20+4", 1, [15], 4, 19))
+        end_turn(w)
+        end_turn(w)
+        with self.assertRaisesRegex(ValueError, "回合"):
+            flow.send(RollResult("1d6+2", 1, [3], 2, 5))
+        self.assertEqual(w.actors["b"].card.current_hp, 20)
+        self.assertEqual(w.encounter.actions, 1)
 
-async def _amain() -> dict:
-    """异步主流程：跑全程 → 打印日志 / 终局 → 返回最终负载。"""
-    payload = await run_full_flow()
+    def test_saving_throw_rolls_for_target_and_requires_failed_save_for_damage(self):
+        w = tavern()
+        flame = command(w, "skill.sacred_flame")
+        execute(w, flame)
+        requests, done = execute(w, flame, 18)
+        self.assertEqual(requests, [("b", "1d20")])
+        self.assertEqual(done, (0, False))
+        self.assertEqual(w.encounter.actions, 0)
+        self.assertEqual(w.actors["b"].card.current_hp, 20)
+        end_turn(w)
+        end_turn(w)
+        requests, done = execute(w, flame, 3, 4)
+        self.assertEqual(requests, [("b", "1d20"), ("a", "1d8")])
+        self.assertEqual(done, (0, True))
+        self.assertEqual(w.actors["b"].card.current_hp, 16)
 
-    print("\n" + "=" * 64)
-    print(f"战斗结束：status={payload['status']} result={payload.get('result')}")
-    print("=" * 64)
+    def test_npc_and_player_use_same_attack_and_save_rules(self):
+        w = tavern()
+        attacker = w.actors["b"].card
+        attacker.class_id = "cleric"
+        attacker.skills = learned_skills_for_class("cleric", 1)
+        hero = w.actors["a"].card
+        hero.save_proficiencies = ["dexterity"]
+        hero.dexterity = 14
+        execute(w, command(w))
+        end_turn(w)
+        flame = command(w, "skill.sacred_flame", "a", "b")
+        requests, done = execute(w, flame, 6, actor="b")
+        self.assertEqual(requests, [("a", "1d20+4")])
+        self.assertEqual(done, (0, False))
+        self.assertEqual(hero.current_hp, 15)
 
-    state = payload["state"]
-    _print_combat_log(state)
-    _print_final_state(state)
-    return payload
+    def test_skill_revalidates_targets_and_charges_exactly_once(self):
+        w = tavern("cleric", 10)
+        ally = PlayerCharacter(id="c", name="旅人", current_hp=4, max_hp=10)
+        w.actors["c"] = Actor(ally, (1, 2), "救人")
+        execute(w, command(w))
+        heal = next(
+            c
+            for c in choices(w, "a")
+            if c["action_id"] == "skill.mass_healing_word"
+            and c.get("target_ids") == ["a", "c"]
+        )
+        learned = next(
+            s for s in w.actors["a"].card.skills if s.skill_id == "mass_healing_word"
+        )
+        learned.charges = 1
+        with self.assertRaises(ValueError):
+            execute(w, dict(heal, target_ids=["a", "a"]))
+        flow = resolve(w, "a", heal)
+        self.assertEqual(next(flow)[2], "1d4+3")
+        flow.send(RollResult("1d4+3", 1, [1], 3, 4))
+        self.assertEqual(learned.charges, 1)
+        self.assertEqual(w.actors["a"].card.current_hp, 15)
+        with self.assertRaises(StopIteration):
+            flow.send(RollResult("1d4+3", 1, [2], 3, 5))
+        self.assertEqual(w.actors["a"].card.current_hp, 19)
+        self.assertEqual(ally.current_hp, 9)
+        self.assertEqual(learned.charges, 0)
+        self.assertGreater(learned.cooldown_left, 0)
+        self.assertEqual(w.encounter.actions, 0)
 
+    def test_stun_surprise_and_damage_over_time_do_not_loop(self):
+        w = tavern()
+        w.actors["b"].card.is_surprised = True
+        hero = w.actors["a"].card
+        hero.add_condition(Condition(ConditionType.STUNNED))
+        _, result = execute(w, command(w))
+        self.assertEqual(result, (1, True))
+        self.assertEqual(w.encounter.current, "a")
+        self.assertEqual(w.encounter.round, 2)
+        w.actors["b"].card.add_condition(
+            Condition(ConditionType.DAMAGE_OVER_TIME, amount=21)
+        )
+        end_turn(w)
+        self.assertFalse(w.actors["b"].card.is_alive)
+        self.assertIsNone(w.encounter)
 
-def test_full_combat_flow() -> None:
-    """pytest 入口：整场战斗应当能从开局一路跑到 finished，并产出结果与日志。
+    def test_smite_scales_on_critical_and_cools_down_after_miss(self):
+        w = tavern("paladin", 2)
+        smite = command(w, "skill.feature_divine_smite")
+        execute(w, smite)
+        requests, _ = execute(w, smite, 20, 1, 1, 1, 1, 1, 1)
+        self.assertEqual([r[1] for r in requests], ["1d20+4", "4d8", "2d4"])
+        self.assertEqual(w.actors["b"].card.current_hp, 14)
+        end_turn(w)
+        end_turn(w)
+        with self.assertRaises(ValueError):
+            execute(w, smite)
+        end_turn(w)
+        end_turn(w)
+        _, (_, success) = execute(w, smite, 1)
+        self.assertFalse(success)
+        self.assertEqual(w.encounter.actions, 0)
+        self.assertFalse(w.actors["a"].card.skills[0].is_available)
 
-    无需 pytest-asyncio——用 asyncio.run 包一层即可在普通 pytest 下运行。
-    """
-    payload = asyncio.run(_amain())
+    def test_harm_uses_exactly_one_damage_branch_on_successful_save(self):
+        w = tavern("cleric", 12)
+        harm = command(w, "skill.harm")
+        execute(w, harm)
+        requests, (_, success) = execute(w, harm, 19, 2, *([1] * 13))
+        self.assertFalse(success)
+        self.assertEqual(requests, [("b", "1d20"), ("a", "14d6")])
+        self.assertEqual(w.actors["b"].card.current_hp, 13)
 
-    assert payload["status"] == "finished", f"战斗未正常结束：{payload}"
-    assert payload.get("result") in (
-        "players_win",
-        "players_lose",
-    ), f"结果应分出胜负，实际={payload.get('result')}"
+    def test_revivify_only_restores_adjacent_downed_character(self):
+        w = tavern("cleric", 5)
+        ally = PlayerCharacter(id="c", name="旅人", current_hp=4, max_hp=10)
+        w.actors["c"] = Actor(ally, (1, 2), "救人")
+        execute(w, command(w))
+        ally.take_damage(4)
+        revive = command(w, "skill.revivify", "c")
+        w.actors["c"].pos = (1, 3)
+        with self.assertRaises(ValueError):
+            execute(w, revive)
+        w.actors["c"].pos = (1, 2)
+        self.assertEqual(execute(w, revive), ([], (0, True)))
+        self.assertTrue(ally.is_alive)
+        self.assertEqual(ally.current_hp, 1)
 
-    state = payload["state"]
-    assert state.get("combat_log"), "战斗日志不应为空"
-    # 结算节点应当落了一条 settle 事件
-    assert any(
-        e.get("event") == "settle" for e in state["combat_log"]
-    ), "缺少 settle 结算事件"
+    def test_departure_removes_turn_and_only_ends_resolved_conflict(self):
+        w = tavern()
+        w.actors["c"] = Actor(NPC(id="c", name="老板"), (1, 2), "保护客人")
+        execute(w, command(w))
+        w.encounter.hostilities.add(frozenset(("c", "b")))
+        second = w.encounter.order[1]
+        w.actors["a"].pos = None
+        self.assertEqual(reconcile(w), 0)
+        self.assertEqual(w.encounter.current, second)
+        self.assertNotIn("a", w.encounter.order)
+        self.assertNotIn("a", w.encounter.initiative)
+        w.actors["b"].pos = None
+        reconcile(w)
+        self.assertIsNone(w.encounter)
 
 
 if __name__ == "__main__":
-    asyncio.run(_amain())
+    unittest.main()

@@ -1,4 +1,4 @@
-"""多供应商模型目录、职责映射与启动初始化的离线测试。"""
+"""多供应商模型目录、职责映射与延迟初始化的离线测试。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
 
-from src.app import app
 from src.common.utils import llm_util
 from src.common.utils.llm_util import (
     LLMConfigurationError,
@@ -32,7 +30,6 @@ def _environment() -> dict[str, str]:
             "deepseek/deepseek-v4-flash,"
             "dashscope/qwen3.5-plus"
         ),
-        "LLM_REASONING_MODEL": "deepseek/deepseek-v4-pro",
         "LLM_FAST_MODEL": "deepseek/deepseek-v4-flash",
         "DM_NARRATION_MODEL": "dashscope/qwen3.5-plus",
     }
@@ -60,7 +57,7 @@ class ModelRegistryTests(unittest.TestCase):
             "deepseek/deepseek-v4-flash",
         )
         self.assertEqual(
-            registry.model_name_for(ModelRole.COMBAT_DECISION),
+            registry.model_name_for(ModelRole.ACTION_COMPILER),
             "deepseek/deepseek-v4-flash",
         )
         self.assertEqual(
@@ -110,12 +107,12 @@ class ModelRegistryTests(unittest.TestCase):
         unknown_provider["LLM_MODELS"] += ",openrouter/openai/gpt"
         cases.append(("模型引用未知供应商", unknown_provider))
 
-        unknown_reasoning = _environment()
-        unknown_reasoning["LLM_REASONING_MODEL"] = "deepseek/missing"
-        cases.append(("推理层引用未知模型", unknown_reasoning))
+        unknown_fast = _environment()
+        unknown_fast["LLM_FAST_MODEL"] = "deepseek/missing"
+        cases.append(("默认引用未知模型", unknown_fast))
 
         unknown_override = _environment()
-        unknown_override["DM_TRIGGER_MODEL"] = "dashscope/missing"
+        unknown_override["DM_DECISION_MODEL"] = "dashscope/missing"
         cases.append(("职责覆盖引用未知模型", unknown_override))
 
         prefix_collision = _environment()
@@ -176,19 +173,3 @@ class ModelRegistryTests(unittest.TestCase):
             self.assertEqual(len(clients), 3)
         finally:
             llm_util._reset_model_registry_for_tests()
-
-
-class ModelRegistryLifespanTests(unittest.TestCase):
-    """验证 ASGI lifespan 在服务请求前初始化模型目录。"""
-
-    def test_fastapi_lifespan_initializes_registry_without_model_probe(self):
-        with patch("src.app.initialize_model_registry") as initialize:
-            with TestClient(app) as client:
-                response = client.get("/api/stories")
-
-        self.assertEqual(response.status_code, 200)
-        initialize.assert_called_once_with()
-
-
-if __name__ == "__main__":
-    unittest.main()

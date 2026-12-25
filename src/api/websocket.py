@@ -1,71 +1,95 @@
-"""多人房间 WebSocket 事件通道。"""
+"""首帧认证后仅收方向和心跳，个人视图由该连接的独立发送任务交付。"""
 
-from __future__ import annotations
+import asyncio
+import json
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
-from src.common.ws.ws_manager import manager as ws_manager
-from src.schemas.room import RoomEvent
-from src.services.room_service import room_service
-from src.services.session_service import session_service
+from src.schemas.room import Direction, SocketAuth
+from src.services.room_service import Connection, GameRoom, RoomMember, room_service
 
 router = APIRouter(tags=["websocket"])
 
 
-@router.websocket("/ws/{user_id}")
-async def agent_websocket(websocket: WebSocket, user_id: str) -> None:
-    """保留通用 ``/invoke`` 图使用的用户级流式通道。"""
-    await ws_manager.connect(user_id, websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        ws_manager.disconnect(user_id, websocket)
+async def _send(socket: WebSocket, link: Connection) -> None:
+    while True:
+        event = await link.outbox.get()
+        if event is None:
+            await socket.close(code=4404, reason="已离开大厅")
+            return
+        async with asyncio.timeout(10):
+            await socket.send_json(event)
+
+
+async def _receive(
+    socket: WebSocket, room: GameRoom, member: RoomMember, link: Connection
+) -> None:
+    while True:
+        async with asyncio.timeout(35):
+            message = await socket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        data = json.loads(message.get("text", ""))
+        if data == {"type": "ping"}:
+            continue
+        frame = Direction.model_validate(data)
+        async with room.lock:
+            if room.game and link in member.connections:
+                room.game.move(member.character_id, link, frame)
 
 
 @router.websocket("/ws/rooms/{room_code}")
-async def room_websocket(websocket: WebSocket, room_code: str, token: str) -> None:
-    """建立经过房间令牌校验的多人事件连接。"""
+async def room_websocket(websocket: WebSocket, room_code: str) -> None:
+    # 凭据只走首帧，避免出现在握手 URL 及访问日志中。
+    await websocket.accept()
     try:
-        room, member = room_service.authenticate(room_code, token)
-    except Exception:
-        await websocket.close(code=4401, reason="房间身份无效")
+        async with asyncio.timeout(10):
+            first = await websocket.receive()
+        if first["type"] == "websocket.disconnect":
+            return
+        auth = SocketAuth.model_validate_json(first.get("text", ""))
+        room, member = room_service.authenticate(room_code, auth.token)
+    except (TimeoutError, ValidationError):
+        await websocket.close(code=4401, reason="请先提交房间身份")
         return
-    await ws_manager.connect_room(room.room_code, member.user_id, websocket)
-    await room_service.set_online(room, member, True)
-    await _broadcast_room(room)
-    payload = await session_service.current_payload(room)
-    if payload is not None:
-        view = session_service.session_view(room, member, payload)
-        await ws_manager.send_room_user(
-            room.room_code,
-            member.user_id,
-            RoomEvent(
-                type="session_updated",
-                room_code=room.room_code,
-                revision=room.revision,
-                payload={"session": view.model_dump()},
-            ).model_dump(),
+    except HTTPException as exc:
+        await websocket.close(
+            code=4404 if exc.status_code == 404 else 4401, reason=exc.detail
         )
+        return
+    link = Connection()
+    async with room.lock:
+        valid = member.character_id in room.members
+        if valid:
+            member.connections.add(link)
+            if room.game:
+                room.game.connections_changed()
+            room.publish()
+    if not valid:
+        await websocket.close(code=4404, reason="已离开大厅")
+        return
+    reader = asyncio.create_task(_receive(websocket, room, member, link))
+    writer = asyncio.create_task(_send(websocket, link))
     try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        ws_manager.disconnect_room(room.room_code, member.user_id, websocket)
-        if ws_manager.room_user_connection_count(room.room_code, member.user_id) == 0:
-            await room_service.set_online(room, member, False)
-            await _broadcast_room(room)
-
-
-async def _broadcast_room(room) -> None:
-    """广播最新大厅/在线状态。"""
-    lobby = room_service.lobby_view(room)
-    await ws_manager.broadcast_room(
-        room.room_code,
-        RoomEvent(
-            type="room_updated",
-            room_code=room.room_code,
-            revision=room.revision,
-            payload={"room": lobby.model_dump()},
-        ).model_dump(),
-    )
+        done, _ = await asyncio.wait(
+            (reader, writer), return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            task.result()
+    except (WebSocketDisconnect, OSError):
+        pass
+    except TimeoutError:
+        await websocket.close(code=4408, reason="连接超时")
+    except (json.JSONDecodeError, ValidationError):
+        await websocket.close(code=4400, reason="方向或心跳格式错误")
+    finally:
+        reader.cancel()
+        writer.cancel()
+        async with room.lock:
+            if link in member.connections:
+                member.connections.remove(link)
+                if room.game:
+                    room.game.connections_changed()
+                room.publish()
+        await asyncio.wait({reader, writer})

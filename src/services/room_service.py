@@ -1,297 +1,243 @@
-"""匿名多人房间与玩家自建角色管理。"""
+"""进程内房间。连接属于成员，成员拥有角色，在线控制权按连接数判定。"""
 
 from __future__ import annotations
 
 import asyncio
 import secrets
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from src.character.creation import build_character_card, character_creation_catalog
-from src.schemas.room import CharacterDraft, CharacterSummary, MemberView, RoomLobbyView
-from src.story.loader import get_registry
+from src.character.creation import build_character_card
+from src.schemas.room import EnterRoom
 
+if TYPE_CHECKING:
+    from src.services.game import Game
+
+
+MAX_PLAYERS = 4
 _ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-_ROOM_CODE_LENGTH = 6
-_MAX_PLAYERS = 6
+
+
+@dataclass(eq=False, slots=True)
+class Connection:
+    """同一个浏览器身份的多个标签各有输入序号和独立写队列。"""
+
+    outbox: asyncio.Queue[dict | None] = field(default_factory=asyncio.Queue)
+    seq: int = -1
+    last_view: dict | None = None
+
+    def deliver(self, view: dict) -> None:
+        """视野、行动与事实都未变时只推坐标。连接建立或视野切换必须发完整状态。"""
+        kind = "room_updated" if view["phase"] == "lobby" else "world_view"
+        previous, self.last_view = self.last_view, view
+        if (
+            previous
+            and view["phase"] == "exploring"
+            and previous["phase"] == "exploring"
+        ):
+            actors = view["actors"]
+            before = previous["actors"]
+            if all(
+                value == previous[k]
+                for k, value in view.items()
+                if k not in ("revision", "actors")
+            ):
+                if actors == before:
+                    return
+                # 位置帧不能携带生命或状态改变，出入视野时由完整视图替换。
+                if len(actors) == len(before) and all(
+                    (old | {"x": new["x"], "y": new["y"]}) == new
+                    for old, new in zip(before, actors)
+                ):
+                    kind = "position_frame"
+                    view = {
+                        "tick": view["revision"],
+                        "revision": view["revision"],
+                        "seq": self.seq,
+                        "positions": [
+                            {"id": a["id"], "x": a["x"], "y": a["y"]} for a in actors
+                        ],
+                    }
+        self.outbox.put_nowait({"type": kind, "payload": view})
 
 
 @dataclass(slots=True)
 class RoomMember:
-    """房间内的匿名玩家身份及其当前冒险角色卡。"""
-
     user_id: str
     display_name: str
-    character_id: str
-    access_token: str
-    character_card: dict[str, Any] = field(default_factory=dict)
-    is_host: bool = False
-    is_online: bool = False
+    character_card: dict[str, Any]
+    goal: str
+    access_token: str = field(repr=False)
+    is_host: bool
+    connections: set[Connection] = field(default_factory=set)
+
+    @property
+    def character_id(self) -> str:
+        return self.character_card["id"]
+
+    def view(self) -> dict:
+        card = self.character_card
+        return {
+            "user_id": self.user_id,
+            "character_id": self.character_id,
+            "display_name": self.display_name,
+            "is_host": self.is_host,
+            "is_online": bool(self.connections),
+            "character": {
+                key: card[key]
+                for key in (
+                    "id",
+                    "name",
+                    "race_id",
+                    "race",
+                    "class_id",
+                    "char_class",
+                    "level",
+                    "max_hp",
+                    "ac",
+                    "speed",
+                    "color",
+                )
+            }
+            | {"initiative": card["initiative_bonus"]},
+        }
+
+    def send(self, kind: str, payload: dict) -> None:
+        for link in self.connections:
+            link.outbox.put_nowait({"type": kind, "payload": payload})
 
 
 @dataclass(slots=True)
 class GameRoom:
-    """一局多人冒险的房间元数据。"""
-
     room_code: str
-    campaign_id: str
-    status: str = "lobby"
-    revision: int = 1
     members: dict[str, RoomMember] = field(default_factory=dict)
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    revision: int = 0
+    game: Game | None = None
 
-    def member_by_token(self, access_token: str) -> RoomMember | None:
-        """按不可预测令牌查找房间成员。"""
-        return next(
-            (
-                member
-                for member in self.members.values()
-                if secrets.compare_digest(member.access_token, access_token)
-            ),
-            None,
-        )
+    @property
+    def phase(self) -> str:
+        return self.game.engine.phase if self.game else "lobby"
 
-    def member_by_character(self, character_id: str) -> RoomMember | None:
-        """按服务端角色 ID 查找其控制者。"""
-        return next(
-            (
-                member
-                for member in self.members.values()
-                if member.character_id == character_id
-            ),
-            None,
-        )
+    @property
+    def online(self) -> set[str]:
+        return {aid for aid, member in self.members.items() if member.connections}
+
+    def lobby(self) -> dict:
+        return {
+            "room_code": self.room_code,
+            "phase": self.phase,
+            "revision": self.revision,
+            "max_players": MAX_PLAYERS,
+            "members": [m.view() for m in self.members.values()],
+        }
+
+    def snapshot(self, member: RoomMember) -> dict:
+        payload = self.lobby()
+        payload["user_id"] = member.user_id
+        if self.game:
+            payload.update(self.game.view(member.character_id))
+        return payload
+
+    def publish(self) -> None:
+        """锁内只产生个人快照。网络发送始终在连接自己的循环中完成。"""
+        self.revision += 1
+        for member in self.members.values():
+            if member.connections:
+                payload = self.snapshot(member)
+                for link in member.connections:
+                    link.deliver(payload)
 
 
 class RoomService:
-    """管理匿名房间、成员令牌和服务端权威角色卡。"""
-
-    def __init__(self) -> None:
+    def __init__(self):
         self._rooms: dict[str, GameRoom] = {}
-        self._registry_lock = asyncio.Lock()
 
-    async def create_room(
-        self, *, display_name: str, character: CharacterDraft, campaign_id: str
-    ) -> tuple[GameRoom, RoomMember]:
-        """创建房间并用角色草稿登记房主。"""
-        registry = get_registry()
-        if registry.get(campaign_id) is None:
-            registry.load_all()
-        if registry.get(campaign_id) is None:
-            raise HTTPException(status_code=404, detail="选择的剧本不存在")
-        async with self._registry_lock:
-            room_code = self._new_room_code()
-            room = GameRoom(room_code=room_code, campaign_id=campaign_id)
-            member = self._new_member(
-                display_name=display_name,
-                character=character,
-                is_host=True,
-            )
-            room.members[member.user_id] = member
-            self._rooms[room_code] = room
-            return room, member
-
-    async def join_room(
-        self, room_code: str, *, display_name: str, character: CharacterDraft
-    ) -> tuple[GameRoom, RoomMember]:
-        """在开局前创建自己的角色并加入房间。"""
-        async with self._registry_lock:
-            room = self.require_room(room_code)
-            if room.status != "lobby":
-                raise HTTPException(status_code=409, detail="房间已经开局")
-            if len(room.members) >= _MAX_PLAYERS:
-                raise HTTPException(status_code=409, detail="房间人数已满")
-            normalized_name = display_name.casefold()
-            if any(
-                member.display_name.casefold() == normalized_name
-                for member in room.members.values()
-            ):
-                raise HTTPException(status_code=409, detail="房间内昵称已被使用")
-            member = self._new_member(
-                display_name=display_name,
-                character=character,
-                is_host=False,
-            )
-            room.members[member.user_id] = member
-            room.revision += 1
-            return room, member
-
-    async def mark_started(self, room: GameRoom) -> None:
-        """把房间切换到游戏中并锁定成员列表。"""
-        async with self._registry_lock:
-            if room.status != "lobby":
-                raise HTTPException(status_code=409, detail="房间已经开局")
-            if not room.members:
-                raise HTTPException(status_code=409, detail="房间内没有玩家")
-            room.status = "playing"
-            room.revision += 1
-
-    async def mark_finished(self, room: GameRoom) -> None:
-        """同步会话结局到房间状态。"""
-        async with self._registry_lock:
-            if room.status != "finished":
-                room.status = "finished"
-                room.revision += 1
-
-    async def bump_revision(self, room: GameRoom) -> int:
-        """命令完成后推进房间视图版本。"""
-        async with self._registry_lock:
-            room.revision += 1
-            return room.revision
-
-    async def set_online(
-        self, room: GameRoom, member: RoomMember, is_online: bool
-    ) -> None:
-        """更新成员在线状态并推进大厅版本。"""
-        async with self._registry_lock:
-            if member.is_online == is_online:
-                return
-            member.is_online = is_online
-            room.revision += 1
-
-    def require_room(self, room_code: str) -> GameRoom:
-        """读取房间，不存在时返回公开 404。"""
-        normalized = room_code.strip().upper()
-        room = self._rooms.get(normalized)
+    def require_room(self, code: str) -> GameRoom:
+        room = self._rooms.get(code.strip().upper())
         if room is None:
-            raise HTTPException(status_code=404, detail="房间不存在")
+            raise HTTPException(404, "房间不存在或服务已重启")
         return room
 
-    def authenticate(
-        self, room_code: str, access_token: str
-    ) -> tuple[GameRoom, RoomMember]:
-        """校验房间访问令牌并返回对应成员。"""
-        room = self.require_room(room_code)
-        member = room.member_by_token(access_token)
-        if member is None:
-            raise HTTPException(status_code=401, detail="房间身份无效或已过期")
-        return room, member
-
-    def lobby_view(self, room: GameRoom) -> RoomLobbyView:
-        """生成不含访问令牌的大厅公开视图。"""
-        return RoomLobbyView(
-            room_code=room.room_code,
-            campaign_id=room.campaign_id,
-            status=room.status,
-            revision=room.revision,
-            max_players=_MAX_PLAYERS,
-            members=[self.member_view(member) for member in room.members.values()],
-        )
-
-    @staticmethod
-    def creation_catalog() -> dict[str, Any]:
-        """返回角色创建目录。"""
-        return character_creation_catalog()
-
-    def member_view(self, member: RoomMember) -> MemberView:
-        """生成包含角色摘要的成员公开视图。"""
-        return MemberView(
-            user_id=member.user_id,
-            display_name=member.display_name,
-            character_id=member.character_id,
-            character=self._character_summary(member.character_card),
-            is_host=member.is_host,
-            is_online=member.is_online,
-        )
-
-    def scene_context(self, room: GameRoom) -> dict[str, Any]:
-        """把房间成员角色卡转换为 SessionEngine 的多人初始上下文。"""
-        host = next(member for member in room.members.values() if member.is_host)
-        party = [
-            {
-                "type": "player",
-                "controller": member.user_id,
-                "card": dict(member.character_card),
-            }
-            for member in room.members.values()
-        ]
-        return {
-            "campaign_id": room.campaign_id,
-            "dm_mode": "llm",
-            "random_seed": secrets.randbelow(2_000_000_000),
-            "user_id": host.user_id,
-            "active_user_id": host.user_id,
-            "active_actor_id": host.character_id,
-            "active_display_name": host.display_name,
-            "party": party,
-        }
-
-    def sync_character_cards(self, room: GameRoom, party: dict[str, Any]) -> None:
-        """把会话中的最新角色对象同步回大厅成员摘要。"""
+    def authenticate(self, code: str, token: str) -> tuple[GameRoom, RoomMember]:
+        room = self.require_room(code)
         for member in room.members.values():
-            actor = party.get(member.character_id)
-            if actor is not None and hasattr(actor, "to_card"):
-                member.character_card = {**member.character_card, **actor.to_card()}
+            if token.isascii() and secrets.compare_digest(member.access_token, token):
+                return room, member
+        raise HTTPException(401, "房间身份无效或已过期")
 
-    def member_for_user(self, room: GameRoom, user_id: str | None) -> RoomMember | None:
-        """读取房间内指定用户。"""
-        return room.members.get(user_id or "")
-
-    def character_card(self, character_id: str) -> dict[str, Any]:
-        """读取当前房间之外不可寻址的角色卡接口已被移除。"""
-        for room in self._rooms.values():
-            member = room.member_by_character(character_id)
-            if member is not None:
-                return member.character_card
-        raise HTTPException(status_code=404, detail="角色不存在")
-
-    def reset(self) -> None:
-        """清空进程内房间；仅供无模型测试隔离。"""
-        self._rooms.clear()
-
-    def _new_room_code(self) -> str:
+    def create(self, request: EnterRoom) -> dict:
         while True:
-            value = "".join(
-                secrets.choice(_ROOM_ALPHABET) for _ in range(_ROOM_CODE_LENGTH)
-            )
-            if value not in self._rooms:
-                return value
+            code = "".join(secrets.choice(_ROOM_ALPHABET) for _ in range(6))
+            if code not in self._rooms:
+                break
+        room = GameRoom(code)
+        response = self.join(room, request)
+        self._rooms[code] = room
+        return response
 
     @staticmethod
-    def _new_member(
-        *, display_name: str, character: CharacterDraft, is_host: bool
-    ) -> RoomMember:
-        user_id = f"user_{secrets.token_hex(8)}"
-        character_id = f"pc_{secrets.token_hex(8)}"
+    def join(room: GameRoom, request: EnterRoom) -> dict:
+        if room.game:
+            raise HTTPException(409, "房间已经开局")
+        if len(room.members) >= MAX_PLAYERS:
+            raise HTTPException(409, "房间人数已满")
+        name = request.display_name
+        if any(
+            m.display_name.casefold() == name.casefold() for m in room.members.values()
+        ):
+            raise HTTPException(409, "房间内昵称已被使用")
         try:
             card = build_character_card(
-                character_id=character_id,
-                name=display_name,
-                race_id=character.race_id,
-                class_id=character.class_id,
-                base_abilities=character.base_abilities,
-                racial_bonus_choices=character.racial_bonus_choices,
+                character_id=f"pc_{secrets.token_hex(8)}",
+                name=name,
+                **request.character.model_dump(exclude={"goal"}),
             )
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return RoomMember(
-            user_id=user_id,
-            display_name=display_name,
-            character_id=character_id,
+            raise HTTPException(422, str(exc)) from exc
+        member = RoomMember(
+            user_id=f"user_{secrets.token_hex(8)}",
+            display_name=name,
             character_card=card,
+            goal=request.character.goal,
             access_token=secrets.token_urlsafe(32),
-            is_host=is_host,
+            is_host=not room.members,
         )
+        room.members[member.character_id] = member
+        room.publish()
+        return {
+            "access_token": member.access_token,
+            "member": member.view(),
+            "room": room.lobby(),
+        }
 
-    @staticmethod
-    def _character_summary(card: dict[str, Any]) -> CharacterSummary:
-        return CharacterSummary(
-            id=str(card["id"]),
-            name=str(card["name"]),
-            race_id=str(card["race_id"]),
-            race=str(card["race"]),
-            class_id=str(card["class_id"]),
-            char_class=str(card["char_class"]),
-            level=int(card.get("level", 1)),
-            max_hp=int(card["max_hp"]),
-            ac=int(card["ac"]),
-            initiative=int(card.get("initiative_bonus", 0)),
-            speed=str(card.get("speed", "30ft")),
-            color=str(card.get("color", "#c9922a")),
-        )
+    def leave(self, room: GameRoom, member: RoomMember) -> None:
+        if room.game:
+            raise HTTPException(409, "开局后请使用暂离，席位将为本人保留")
+        departing = list(room.members.values()) if member.is_host else [member]
+        for person in departing:
+            del room.members[person.character_id]
+            for link in person.connections:
+                link.outbox.put_nowait(None)
+            person.connections.clear()
+        if member.is_host:
+            del self._rooms[room.room_code]
+        else:
+            room.publish()
+
+    async def shutdown(self) -> None:
+        tasks = [
+            task
+            for room in self._rooms.values()
+            if room.game
+            for task in room.game.tasks
+        ]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._rooms.clear()
 
 
 room_service = RoomService()

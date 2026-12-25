@@ -6,9 +6,9 @@
 继承关系::
 
     Combatant（参战者）               # 引擎每回合都要读的最小子集 == 怪物卡
-    ├── Monster（怪物）               # 就是参战者本身，默认敌人阵营、DM 操控
-    └── Character（角色）             # 追加完整卡面：种族/职业/熟练/技能/背包
-        ├── PlayerCharacter（玩家角色） # 玩家操控，先攻/攻击/豁免靠中断报骰
+    ├── Monster（怪物）               # 就是参战者本身，由模型选择行动
+    └── Character（角色）             # 追加完整卡面：种族/职业/熟练/技能
+        ├── PlayerCharacter（玩家角色） # 玩家角色，控制者由房间决定
         └── NPC（非玩家角色）          # 同样的完整卡面，但由 DM 操控
 
 字段沿用 docs/原始数据.md 的卡面（英文键），便于直接从卡面 JSON 加载、写回世界库。
@@ -20,8 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from src.model.attack import Attack
-from src.model.effects import Condition, InventoryItem, LearnedSkill
-from src.model.enums import Ability, Faction, LifeState, ConditionType
+from src.model.effects import Condition, LearnedSkill
+from src.model.enums import Ability, LifeState, ConditionType
 
 
 def ability_modifier(score: int) -> int:
@@ -44,8 +44,8 @@ def proficiency_bonus_for_level(level: int) -> int:
 class Combatant:
     """一切参战者的公共基类，等价于 docs/原始数据.md 第 3 节的「怪物卡」。
 
-    引擎每回合都要读的字段都在这里：六属性、HP、AC、先攻、区域、攻击、状态，
-    以及战斗运行时追加字段（阵营/操控/先攻值/被突袭）。
+    引擎每回合都要读的字段都在这里：六属性、HP、AC、先攻、攻击、状态，
+    以及战斗运行时追加字段（突袭与专注）。
     子类不再重复这些字段，只追加各自独有的部分。
     """
 
@@ -68,18 +68,13 @@ class Combatant:
     temporary_hp: int = 0  # 临时 HP
     ac: int = 10  # 护甲等级
     initiative_bonus: int = 0  # 先攻调整值
-    current_zone: str = "前排"  # 当前区域
     life_state: LifeState = LifeState.ALIVE  # 存活状态
 
     # —— 攻击手段与当前状态 ——
     attacks: list[Attack] = field(default_factory=list)  # 攻击
     conditions: list[Condition] = field(default_factory=list)  # 状态
 
-    # —— 战斗运行时追加字段（不入卡库，战斗结束后丢弃）——
-    faction: Faction = Faction.ENEMY  # 阵营
-    is_player_controlled: bool = False  # 是否玩家控制
-    controller: str | None = None  # 操控者：玩家 user_id，中断时据此推给正确的人
-    initiative: int | None = None  # 先攻值：本场掷出的先攻结果，用于排序
+    # —— 角色在地图和战斗中持续保留的状态 ——
     is_surprised: bool = False  # 被突袭：True 则跳过自己的第一个回合
     concentration_skill_id: str | None = None  # 当前维持的专注技能
 
@@ -189,7 +184,6 @@ class Combatant:
             "temporary_hp": self.temporary_hp,
             "ac": self.ac,
             "initiative_bonus": self.initiative_bonus,
-            "current_zone": self.current_zone,
             "life_state": self.life_state.value,
             "attacks": [a.to_dict() for a in self.attacks],
             "conditions": [s.to_dict() for s in self.conditions],
@@ -217,7 +211,6 @@ class Combatant:
             "temporary_hp": int(data.get("temporary_hp", 0)),
             "ac": int(data.get("ac", 10)),
             "initiative_bonus": int(data.get("initiative_bonus", 0)),
-            "current_zone": data.get("current_zone", "前排"),
             "life_state": LifeState(data.get("life_state", LifeState.ALIVE)),
             "attacks": [Attack.from_dict(a) for a in data.get("attacks", [])],
             "conditions": [Condition.from_dict(s) for s in data.get("conditions", [])],
@@ -232,11 +225,8 @@ class Combatant:
 class Monster(Combatant):
     """怪物卡 = 角色卡的子集（无背包/升级/社交熟练）。
 
-    默认敌人阵营、DM 操控；「这回合怎么打」由 DM 决定，命中/伤害/HP 全由引擎结算。
+    由模型选择行动；「这回合怎么打」由 DM 决定，命中/伤害/HP 全由引擎结算。
     """
-
-    faction: Faction = Faction.ENEMY  # 阵营
-    is_player_controlled: bool = False  # 是否玩家控制
 
     @classmethod
     def from_card(cls, data: dict) -> "Monster":
@@ -251,7 +241,7 @@ class Monster(Combatant):
 class Character(Combatant):
     """拥有完整卡面的人形参战者：玩家角色与 NPC 的公共父类。
 
-    在 `Combatant` 之上追加身份、熟练、技能、背包等字段——这些是怪物没有的部分，
+    在 `Combatant` 之上追加身份、熟练、技能等字段——这些是怪物没有的部分，
     因此放在这一层，避免怪物白白携带。
     """
 
@@ -279,10 +269,9 @@ class Character(Combatant):
     armor_proficiencies: list[str] = field(default_factory=list)  # 护甲熟练项
     weapon_proficiencies: list[str] = field(default_factory=list)  # 武器熟练项
 
-    # —— 技能 / 背包 ——
+    # —— 技能 ——
     skills: list[LearnedSkill] = field(default_factory=list)  # 已学技能
     features: list[str] = field(default_factory=list)  # 已解锁职业/通用特性 id
-    inventory: list[InventoryItem] = field(default_factory=list)  # 背包
 
     @property
     def proficiency_bonus(self) -> int:
@@ -318,7 +307,6 @@ class Character(Combatant):
                 "weapon_proficiencies": list(self.weapon_proficiencies),
                 "skills": [s.to_dict() for s in self.skills],
                 "features": list(self.features),
-                "inventory": [i.to_dict() for i in self.inventory],
             }
         )
         return card
@@ -352,9 +340,6 @@ class Character(Combatant):
                 "weapon_proficiencies": list(data.get("weapon_proficiencies", [])),
                 "skills": [LearnedSkill.from_dict(s) for s in data.get("skills", [])],
                 "features": list(data.get("features", [])),
-                "inventory": [
-                    InventoryItem.from_dict(i) for i in data.get("inventory", [])
-                ],
             }
         )
         return params
@@ -367,10 +352,7 @@ class Character(Combatant):
 
 @dataclass(slots=True)
 class PlayerCharacter(Character):
-    """玩家操控的冒险者：先攻/攻击/伤害/豁免靠 interrupt 报骰。"""
-
-    faction: Faction = Faction.PLAYER  # 阵营
-    is_player_controlled: bool = True  # 是否玩家控制
+    """玩家操控的冒险者：玩家与托管角色按检定请求掷骰。"""
 
     @classmethod
     def from_card(cls, data: dict) -> "PlayerCharacter":
@@ -380,13 +362,7 @@ class PlayerCharacter(Character):
 
 @dataclass(slots=True)
 class NPC(Character):
-    """NPC：与玩家角色共享完整卡面，但由 DM 操控、引擎自动掷骰。
-
-    阵营默认友方（玩家方），可在创建时改为敌人；与「怪物」的区别在于拥有完整卡面。
-    """
-
-    faction: Faction = Faction.PLAYER  # 阵营
-    is_player_controlled: bool = False  # 是否玩家控制
+    """NPC：与玩家角色共享完整卡面，但由 DM 操控、引擎自动掷骰。"""
 
     @classmethod
     def from_card(cls, data: dict) -> "NPC":
