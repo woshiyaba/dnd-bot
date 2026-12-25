@@ -1,3 +1,4 @@
+import './dice.css'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type DiceBox from '@3d-dice/dice-box-threejs'
 import type { RollAnimation } from '../types/game'
@@ -14,12 +15,6 @@ const OBSIDIAN_DICE_THEME = {
   outline: '#080a0e',
   texture: 'none',
   material: 'metal' as const,
-}
-
-function diceCountForExpression(expression: string) {
-  const match = expression.trim().match(/^(\d*)d\d+/i)
-  const count = Number(match?.[1] || 1)
-  return Math.max(1, Math.min(Number.isFinite(count) ? count : 1, 12))
 }
 
 export function DiceAnimator({
@@ -41,10 +36,7 @@ export function DiceAnimator({
   const [sceneStarted, setSceneStarted] = useState(false)
   const [skipRequested, setSkipRequested] = useState(false)
   const [settled, setSettled] = useState(false)
-  const reduceMotion = useMemo(
-    () => window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-    [],
-  )
+  const reduceMotion = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches, [])
   const animationKey = animation?.key
 
   activeAnimationRef.current = animation
@@ -95,7 +87,7 @@ export function DiceAnimator({
   useEffect(() => {
     if (!animation || animation.phase !== 'rolling' || !animation.result) return
 
-    const resultKey = `${animation.key}:${animation.result.roll_id}`
+    const resultKey = `${animation.key}:${animation.result.roll_request_id}`
     if (rolledResultKeyRef.current === resultKey) return
     rolledResultKeyRef.current = resultKey
 
@@ -143,25 +135,11 @@ export function DiceAnimator({
     [],
   )
 
-  const rolls = useMemo(
-    () =>
-      animation?.result?.rolls ??
-      Array.from(
-        { length: diceCountForExpression(animation?.expression ?? '1d20') },
-        () => undefined,
-      ),
-    [animation?.expression, animation?.result?.rolls],
-  )
-  const naturalRoll = animation?.result?.rolls.length === 1
-    ? animation.result.rolls[0]
-    : undefined
+  const naturalRoll = animation?.result?.rolls.length === 1 ? animation.result.rolls[0] : undefined
   const isCritical = animation?.diceType === 'd20' && naturalRoll === 20
   const isFailure = animation?.diceType === 'd20' && naturalRoll === 1
   const showScene = Boolean(
-    animation?.phase === 'rolling' &&
-      animation.result &&
-      !reduceMotion &&
-      !rollError,
+    animation?.phase === 'rolling' && animation.result && !reduceMotion && !rollError,
   )
   const waitingForServer = animation?.phase === 'rolling' && !animation.result
 
@@ -192,7 +170,7 @@ export function DiceAnimator({
       className={`dice-overlay ${animation ? `phase-${animation.phase}` : 'is-dormant'}`}
       onClick={skipOrClose}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (animation?.phase === 'rolling' && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault()
           skipOrClose()
         }
@@ -203,9 +181,7 @@ export function DiceAnimator({
       <div
         className={`dice-stage ${animation?.phase === 'ready' ? 'is-ready' : 'is-rolling'} ${
           settled ? 'is-settled' : ''
-        } ${settled && isCritical ? 'is-critical' : ''} ${
-          settled && isFailure ? 'is-failure' : ''
-        }`}
+        } ${settled && isCritical ? 'is-critical' : ''} ${settled && isFailure ? 'is-failure' : ''}`}
       >
         <div
           aria-hidden="true"
@@ -215,19 +191,6 @@ export function DiceAnimator({
 
         {animation?.phase === 'ready' ? (
           <>
-            {animation.purpose === 'free' ? (
-              <button
-                aria-label="取消自由掷骰"
-                className="dice-cancel"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onComplete()
-                }}
-                type="button"
-              >
-                ×
-              </button>
-            ) : null}
             <button
               aria-label={`点击投掷 ${animation.diceType.toUpperCase()}`}
               className="dice-roll-trigger"
@@ -241,26 +204,21 @@ export function DiceAnimator({
                 <i />
                 <b>{animation.diceType.toUpperCase()}</b>
               </span>
-              <strong>点击召唤命运之骰</strong>
+              <strong>点击掷骰</strong>
             </button>
             <p className="dice-expression">{animation.expression.toUpperCase()}</p>
             {animation.prompt ? <p className="dice-prompt">{animation.prompt}</p> : null}
-            {animation.bonus !== undefined ? (
-              <span className="dice-bonus">
-                引擎加值 {animation.bonus >= 0 ? '+' : ''}{animation.bonus}
-              </span>
-            ) : null}
           </>
         ) : animation ? (
           <>
             <div className="dice-roll-heading">
-              <span>{animation.purpose === 'free' ? '自由投掷' : '命运检定'}</span>
+              <span>命运检定</span>
               <strong>{animation.expression.toUpperCase()}</strong>
             </div>
             {settled && animation.result ? (
               <div className="dice-total">
                 <div className="dice-roll-breakdown" aria-label="各骰点数">
-                  {rolls.map((value, index) => (
+                  {animation.result.rolls.map((value, index) => (
                     <span key={`${animation.key}-${index}`}>{value}</span>
                   ))}
                   {animation.result.modifier ? (
@@ -270,17 +228,15 @@ export function DiceAnimator({
                     </em>
                   ) : null}
                 </div>
-                <strong aria-label={`总点数 ${animation.result.total}`}>
-                  {animation.result.total}
-                </strong>
+                <strong aria-label={`总点数 ${animation.result.total}`}>{animation.result.total}</strong>
                 <small>
                   {isCritical
-                    ? '命运眷顾 · 大成功'
+                    ? '自然 20'
                     : isFailure
-                      ? '命运低语 · 大失败'
+                      ? '自然 1'
                       : animation.result.modifier
                         ? `修正 ${animation.result.modifier > 0 ? '+' : ''}${animation.result.modifier}`
-                        : `${animation.result.display_name} 的结果`}
+                        : '检定结果'}
                 </small>
                 {rollError ? <p className="dice-render-error">{rollError}</p> : null}
               </div>
@@ -289,7 +245,7 @@ export function DiceAnimator({
                 <span aria-hidden="true" className="dice-status-orbit" />
                 <p>
                   {waitingForServer
-                    ? '正在确认服务器点数…'
+                    ? '正在投掷…'
                     : skipRequested
                       ? '正在呈现最终点数…'
                       : engineStatus === 'loading' || !sceneStarted

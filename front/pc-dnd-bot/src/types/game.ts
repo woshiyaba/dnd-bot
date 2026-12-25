@@ -9,6 +9,7 @@ export type AbilityId =
   | 'charisma'
 
 export type CharacterDraft = {
+  goal?: string
   race_id: string
   class_id: string
   base_abilities: Record<AbilityId, number>
@@ -81,8 +82,7 @@ export type MemberView = {
 
 export type RoomLobbyView = {
   room_code: string
-  campaign_id: string
-  status: 'lobby' | 'playing' | 'finished'
+  phase: 'lobby' | 'exploring' | 'combat' | 'finished'
   revision: number
   max_players: number
   members: MemberView[]
@@ -100,151 +100,11 @@ export type RoomAuthResponse = {
   room: RoomLobbyView
 }
 
-export type CharacterView = {
-  id: string
-  name: string
-  race?: string
-  race_id?: string
-  char_class?: string
-  class_id?: string
-  level: number
-  experience: number
-  next_level_experience?: number | null
-  pending_ability_points: number
-  abilities: Partial<Record<AbilityId, number>>
-  ability_modifiers: Partial<Record<AbilityId, number>>
-  skills: Array<{
-    skill_id: string
-    name: string
-    source_type: string
-    types: string[]
-    charges?: number | null
-    cooldown_left: number
-    cooldown_rounds: number
-  }>
-  features: string[]
-  inventory: Array<{ item_id: string; quantity: number; name: string }>
-  equipment: string[]
-  current_hp: number
-  max_hp: number
-  temporary_hp: number
-  ac: number
-  life_state?: string
-  conditions: string[]
-  current_zone?: string
-  initiative?: number | null
-  controller_user_id?: string
-  display_name?: string
-  is_self: boolean
-  is_online: boolean
-  color: string
-}
-
-export type TimelineEntry = {
-  id: string
-  role: 'dm' | 'player' | 'system'
-  content: string
-  sender_user_id?: string
-  sender_name?: string
-  character_id?: string
-}
-
-export type PendingInteraction = {
-  interrupt_type: string
-  prompt: string
-  required_dice?: string
-  bonus: number
-  directed_to_user_id?: string
-  directed_to_character_id?: string
-  directed_to_name?: string
-  is_yours: boolean
-  options?: {
-    attack?: Array<{
-      attack_name: string
-      range?: string
-      targets?: Array<{ id: string; name: string; zone?: string }>
-    }>
-    move?: Array<{ target_zone: string }>
-    rule_actions?: RuleActionEntry[]
-    natural_language?: boolean
-    pass?: boolean
-    actions_remaining?: number
-    general_actions_remaining?: number
-    extra_attacks_remaining?: number
-    attack_only?: boolean
-  }
-}
-
-export type SessionView = {
-  room: {
-    room_code: string
-    campaign_id: string
-    campaign_title: string
-    status: 'lobby' | 'playing' | 'finished'
-    revision: number
-    is_host: boolean
-    online_count: number
-    member_count: number
-  }
-  session_status: 'idle' | 'awaiting_input' | 'interrupted' | 'finished'
-  scene: {
-    location: string
-    description: string
-    exits: string[]
-    threat?: string
-    image?: string
-    round?: number
-    phase?: string
-    actors: Array<{ id: string; name: string; disposition: string }>
-    visited_locations: string[]
-    initiative_order: string[]
-    current_actor_id?: string | null
-  }
-  party: CharacterView[]
-  enemies: CharacterView[]
-  available_actions: RuleActionEntry[]
-  clues: Array<{ id: string; text: string }>
-  timeline: TimelineEntry[]
-  pending_interaction?: PendingInteraction
-  recent_resolution: {
-    check?: Record<string, unknown>
-    combat?: Record<string, unknown>
-  }
-}
-
-export type RuleActionEntry = {
-  action_id: string
-  name: string
-  description: string
-  source_kind: 'skill' | 'item' | 'quest_feature'
-  source_ref: string
-  enabled: boolean
-  unavailable_reason?: string | null
-  min_targets: number
-  max_targets: number
-  targets: Array<{
-    id: string
-    name: string
-    faction: string
-    zone?: string
-    life_state: string
-  }>
-  usage: { kind: string; [key: string]: unknown }
-}
-
-export type DiceRollResult = {
-  roll_id: string
-  room_code: string
-  purpose: 'free' | 'interaction'
-  expression: string
-  dice_type: DiceType
+export type Roll = { roll_request_id: string; purpose: string; expression: string }
+export type DiceRollResult = Roll & {
   rolls: number[]
   modifier: number
   total: number
-  user_id: string
-  display_name: string
-  character_id: string
-  created_at: string
 }
 
 export type RollAnimation = {
@@ -252,97 +112,120 @@ export type RollAnimation = {
   diceType: DiceType
   expression: string
   phase: 'ready' | 'rolling'
-  purpose: 'free' | 'interaction'
-  isOwner: boolean
-  prompt?: string
-  bonus?: number
+  prompt: string
   result?: DiceRollResult
 }
 
-export type RoomEvent = {
-  type: string
-  room_code: string
-  revision: number
-  payload?: {
-    room?: RoomLobbyView
-    session?: SessionView
-    roll?: DiceRollResult
-    node?: string
-    content?: string
+export type Position = { x: number; y: number }
+export type Direction = 'up' | 'down' | 'left' | 'right'
+export type Entity = { id: string; name: string }
+export type Actor = Entity &
+  Position & {
+    hp: number
+    max_hp: number
+    ac: number
+    kind: 'player' | 'npc'
+    status: string[]
+    color: string
   }
+
+export type Item = Entity & {
+  kind: 'cup' | 'jug' | 'potion' | 'vial' | 'antidote'
+  quantity: number
+  description: string
 }
 
-export type StorySummary = {
-  campaign_id: string
-  title: string
-  premise: string
-  theme: string
-  tone: string
-  duration_minutes: number
-  recommended_player_count: number
-  gameplay_focus: string[]
-  content_warnings: string[]
-  beat_count: number
+export type Prop = Entity &
+  Position & {
+    kind: 'door' | 'exit' | 'hearth' | 'counter' | 'table' | 'sink' | 'chest' | 'barrel' | 'shelf'
+    description: string
+    open?: boolean
+  }
+
+export type Action = {
+  kind:
+    | 'move'
+    | 'look'
+    | 'search'
+    | 'open'
+    | 'close'
+    | 'take'
+    | 'drop'
+    | 'give'
+    | 'pour'
+    | 'drink'
+    | 'say'
+    | 'use'
+    | 'attack'
+    | 'wait'
+    | 'end_turn'
+  label: string
+  target_id?: string
+  target_ids?: string[]
+  item_id?: string
+  action_id?: string
+  quantity?: number
+  direction?: Direction
 }
 
-export type StoryConversationMessage = {
-  role: 'user' | 'assistant'
-  content: string
+export type Receipt = {
+  command_id: string
+  status: 'resolved' | 'roll_required' | 'rejected'
+  reason?: string
+  dice?: DiceRollResult
 }
 
-export type StoryQuestion = {
-  id: string
-  question: string
-  why_it_matters: string
-  suggested_options: string[]
-  allow_free_text: boolean
+export type World = {
+  actor_id: string
+  elapsed: number
+  outcome: string | null
+  card: Record<AbilityId, number> & {
+    current_hp: number
+    max_hp: number
+    ac: number
+    temporary_hp: number
+    name: string
+    race: string
+    char_class: string
+    level: number
+    equipment: string[]
+    skills: { skill_id: string; name: string; cooldown_left: number; charges: number | null }[]
+  }
+  actors: Actor[]
+  items: (Item & Position)[]
+  inventory: Item[]
+  events: { id: string; text: string; elapsed: number }[]
+  evidence: string[]
+  actions: Action[]
+  map: { tiles: string[]; props: Prop[]; visible: [number, number][] }
+  roll: Roll | null
+  combat: {
+    current: string | null
+    turn_id: string
+    round: number
+    moves: number
+    actions: number
+    extra_attacks: number
+    order: string[]
+    initiative: Record<string, number>
+    opponents: string[]
+  } | null
 }
 
-export type StoryInterviewResponse = {
-  status: 'needs_clarification' | 'ready_for_confirmation' | 'confirmed'
-  assistant_message: string
-  design_brief: Record<string, unknown>
-  questions: StoryQuestion[]
+type PrivateRoom = RoomLobbyView & {
+  user_id: string
+  ai_errors: { request_id: string; message: string }[]
+  thinking: boolean
+  narrations: { event_id: string; text: string }[]
 }
 
-export type StoryDraftResponse = {
-  draft_id: string
-  expires_at: string
-  story: StorySummary
-  quality?: StoryQualityMetrics | null
-}
+export type Playing = PrivateRoom & World & { phase: 'exploring' | 'combat' | 'finished' }
+export type Snapshot = (PrivateRoom & { phase: 'lobby' }) | Playing
 
-export type StoryQualityMetrics = {
-  act_count: number
-  playable_beat_count: number
-  location_count: number
-  clue_count: number
-  encounter_count: number
-  branch_count: number
-  semantic_trigger_count: number
-  shortest_minutes: number
-  longest_minutes: number
-  repair_count: number
-  continuity_passed: boolean
-  quality_notes: string[]
-}
-
-export type StoryGenerationTaskResponse = {
-  can_retry: boolean
-  task_id: string
-  status:
-    | 'queued'
-    | 'running'
-    | 'completed'
-    | 'failed'
-    | 'cancel_requested'
-    | 'cancelled'
-  stage: string
-  progress: number
-  created_at: string
-  updated_at: string
-  llm_calls_used: number
-  llm_calls_limit: number
-  error?: string | null
-  draft?: StoryDraftResponse | null
-}
+export type RoomEvent =
+  | { type: 'world_view' | 'room_updated'; payload: Snapshot }
+  | { type: 'action_result'; payload: Receipt }
+  | {
+      type: 'position_frame'
+      payload: { tick: number; revision: number; seq: number; positions: (Position & { id: string })[] }
+    }

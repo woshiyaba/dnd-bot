@@ -1,327 +1,181 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, gameApi, roomWebSocketUrl } from '../api/client'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ApiError, roomApi } from '../api/client'
 import type {
-  DiceRollResult,
-  DiceType,
+  Action,
+  Direction,
+  Receipt,
   RollAnimation,
   RoomCredential,
   RoomEvent,
-  RoomLobbyView,
-  SessionView,
+  Snapshot,
 } from '../types/game'
 import { diceTypeForExpression } from '../utils/dice'
 
-export function useGameRoom(credential: RoomCredential) {
-  const [lobby, setLobby] = useState<RoomLobbyView | null>(null)
-  const [session, setSession] = useState<SessionView | null>(null)
-  const [streamText, setStreamText] = useState('')
-  const [rollAnimation, setRollAnimation] = useState<RollAnimation | null>(null)
-  const [isBusy, setIsBusy] = useState(false)
-  const [isDmThinking, setIsDmThinking] = useState(false)
-  const [isConnected, setIsConnected] = useState(false)
+function statusMessage(code: number) {
+  return code === 401 ? '房间凭据已失效。' : '房间已解散或服务已重启。'
+}
+
+export function useGameRoom(credential: RoomCredential, onExpired: (reason: string) => void) {
+  const api = useMemo(() => roomApi(credential), [credential])
+  const socket = useRef<WebSocket | null>(null)
+  const seq = useRef(0)
+  const [connected, setConnected] = useState(false)
+  const [snapshot, setSnapshot] = useState<Snapshot>()
   const [error, setError] = useState('')
-  const latestRevision = useRef(0)
-  const promptedInteractionKey = useRef('')
-  const rollRequestInFlight = useRef(false)
-  const seenRollIds = useRef(new Set<string>())
-
-  const acceptSession = useCallback((next: SessionView) => {
-    if (next.room.revision < latestRevision.current) return
-    latestRevision.current = next.room.revision
-    setSession(next)
-    setStreamText('')
-    setIsDmThinking(false)
+  const [throwing, setThrowing] = useState<RollAnimation | null>(null)
+  const [starting, setStarting] = useState(false)
+  const accept = useCallback((next: Snapshot) => {
+    setSnapshot((old) => (old && old.revision > next.revision ? old : next))
   }, [])
-
-  const showRollResult = useCallback(
-    (roll: DiceRollResult) => {
-      if (seenRollIds.current.has(roll.roll_id)) return
-      seenRollIds.current.add(roll.roll_id)
-      if (seenRollIds.current.size > 200) {
-        const oldestRollId = seenRollIds.current.values().next().value
-        if (oldestRollId) seenRollIds.current.delete(oldestRollId)
+  const report = useCallback(
+    (reason: unknown) => {
+      if (reason instanceof ApiError && [401, 404].includes(reason.status)) {
+        onExpired(statusMessage(reason.status))
+      } else {
+        setError(reason instanceof Error ? reason.message : '请求失败。')
       }
-      setRollAnimation((current) => {
-        const belongsToActiveRoll =
-          current?.isOwner === true &&
-          current.phase === 'rolling' &&
-          roll.user_id === credential.member.user_id &&
-          roll.dice_type === current.diceType
-        if (belongsToActiveRoll) {
-          return { ...current, result: roll }
-        }
-        if (current) return current
-        return {
-          key: roll.roll_id,
-          diceType: roll.dice_type,
-          expression: roll.expression,
-          phase: 'rolling',
-          purpose: roll.purpose,
-          isOwner: false,
-          result: roll,
-        }
-      })
     },
-    [credential.member.user_id],
+    [onExpired],
   )
 
   useEffect(() => {
-    let closed = false
-    let socket: WebSocket | null = null
-    let reconnectTimer: number | undefined
-    let heartbeatTimer: number | undefined
-
-    const connect = () => {
-      socket = new WebSocket(roomWebSocketUrl(credential))
-      socket.onopen = () => {
-        setIsConnected(true)
-        heartbeatTimer = window.setInterval(() => socket?.send('ping'), 20_000)
-      }
-      socket.onmessage = (event) => {
-        let message: RoomEvent
-        try {
-          message = JSON.parse(event.data as string) as RoomEvent
-        } catch {
-          return
-        }
-        if (message.type === 'room_updated' && message.payload?.room) {
-          setLobby(message.payload.room)
-          return
-        }
-        if (message.type === 'session_updated' && message.payload?.session) {
-          acceptSession(message.payload.session)
-          return
-        }
-        if (message.type === 'dm_stream_start') {
-          setStreamText('')
-          setIsDmThinking(true)
-          return
-        }
-        if (message.type === 'dm_stream') {
-          setIsDmThinking(true)
-          setStreamText((current) => `${current}${message.payload?.content ?? ''}`)
-          return
-        }
-        if (message.type === 'dm_stream_end') {
-          setIsDmThinking(false)
-          return
-        }
-        if (message.type === 'dice_rolled' && message.payload?.roll) {
-          showRollResult(message.payload.roll)
-        }
-      }
-      socket.onclose = () => {
-        setIsConnected(false)
-        if (heartbeatTimer) window.clearInterval(heartbeatTimer)
-        if (!closed) reconnectTimer = window.setTimeout(connect, 1600)
-      }
-      socket.onerror = () => socket?.close()
-    }
-
-    void gameApi.lobby(credential.roomCode).then(setLobby).catch(() => undefined)
-    void gameApi
-      .session(credential)
-      .then(acceptSession)
-      .catch((reason: unknown) => {
-        if (!(reason instanceof ApiError) || reason.status !== 409) {
-          setError(reason instanceof Error ? reason.message : '无法恢复房间')
-        }
-      })
-    connect()
-    return () => {
-      closed = true
-      if (reconnectTimer) window.clearTimeout(reconnectTimer)
-      if (heartbeatTimer) window.clearInterval(heartbeatTimer)
-      socket?.close()
-    }
-  }, [acceptSession, credential, showRollResult])
-
-  useEffect(() => {
-    if (rollAnimation || !session) return
-    const pending = session.pending_interaction
-    if (
-      !pending?.is_yours ||
-      pending.interrupt_type === 'declare_action' ||
-      !pending.required_dice
-    ) {
-      return
-    }
-    const interactionKey = [
-      session.room.revision,
-      pending.interrupt_type,
-      pending.directed_to_character_id ?? '',
-      pending.required_dice,
-    ].join(':')
-    if (promptedInteractionKey.current === interactionKey) return
-    promptedInteractionKey.current = interactionKey
-    setRollAnimation({
-      key: `interaction-${interactionKey}`,
-      diceType: diceTypeForExpression(pending.required_dice),
-      expression: pending.required_dice,
-      phase: 'ready',
-      purpose: 'interaction',
-      isOwner: true,
-      prompt: pending.prompt,
-      bonus: pending.bonus,
-    })
-  }, [rollAnimation, session])
-
-  const run = useCallback(async <T,>(request: () => Promise<T>): Promise<T | null> => {
-    setIsBusy(true)
-    setError('')
-    try {
-      return await request()
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '请求失败')
-      return null
-    } finally {
-      setIsBusy(false)
-    }
-  }, [])
-
-  const runDmRequest = useCallback(
-    async <T,>(request: () => Promise<T>): Promise<T | null> => {
-      setIsDmThinking(true)
+    let active = true
+    let heartbeat: number
+    let reconnect: number
+    // 握手被拒的浏览器可能只给出 1006，用同一身份的 HTTP 请求识别无效房间。
+    async function connect() {
       try {
-        return await run(request)
-      } finally {
-        setIsDmThinking(false)
-      }
-    },
-    [run],
-  )
-
-  const startRoom = useCallback(async () => {
-    setIsBusy(true)
-    setError('')
-    try {
-      let next: SessionView
-      try {
-        next = await gameApi.start(credential)
+        const view = await api.read()
+        if (!active) return
+        accept(view)
       } catch (reason) {
-        if (
-          !(reason instanceof ApiError) ||
-          reason.status !== 409 ||
-          reason.code !== 'player_count_mismatch'
-        ) {
-          throw reason
-        }
-        const confirmed = window.confirm(`${reason.message}\n\n是否仍按静态敌人配置开始冒险？`)
-        if (!confirmed) return
-        next = await gameApi.start(credential, true)
-      }
-      acceptSession(next)
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '开局失败')
-    } finally {
-      setIsBusy(false)
-    }
-  }, [acceptSession, credential])
-
-  const sendMessage = useCallback(
-    async (content: string) => {
-      const next = await runDmRequest(() => gameApi.message(credential, content))
-      if (next) acceptSession(next)
-      return next !== null
-    },
-    [acceptSession, credential, runDmRequest],
-  )
-
-  const submitAction = useCallback(
-    async (action: Record<string, unknown>) => {
-      const next = await runDmRequest(() => gameApi.action(credential, action))
-      if (next) acceptSession(next)
-      return next !== null
-    },
-    [acceptSession, credential, runDmRequest],
-  )
-
-  const submitLevelUp = useCallback(
-    async (increases: Record<string, number>) => {
-      const next = await run(() => gameApi.levelUp(credential, increases))
-      if (next) acceptSession(next)
-    },
-    [acceptSession, credential, run],
-  )
-
-  const transferItem = useCallback(
-    async (itemId: string, targetId: string, quantity: number) => {
-      const next = await run(() => gameApi.transferItem(credential, itemId, targetId, quantity))
-      if (next) acceptSession(next)
-    },
-    [acceptSession, credential, run],
-  )
-
-  const prepareFreeRoll = useCallback((diceType: DiceType) => {
-    if (rollRequestInFlight.current) return
-    setRollAnimation({
-      key: `free-${Date.now()}`,
-      diceType,
-      expression: diceType,
-      phase: 'ready',
-      purpose: 'free',
-      isOwner: true,
-    })
-  }, [])
-
-  const startPreparedRoll = useCallback(async () => {
-    if (
-      !rollAnimation ||
-      rollAnimation.phase !== 'ready' ||
-      !rollAnimation.isOwner ||
-      rollRequestInFlight.current
-    ) {
-      return
-    }
-    const preparedRoll = rollAnimation
-    rollRequestInFlight.current = true
-    setRollAnimation({ ...preparedRoll, phase: 'rolling' })
-    try {
-      if (preparedRoll.purpose === 'free') {
-        const roll = await run(() => gameApi.freeRoll(credential, preparedRoll.diceType))
-        if (roll) {
-          showRollResult(roll)
-        } else {
-          setRollAnimation((current) =>
-            current?.key === preparedRoll.key ? null : current,
-          )
-        }
+        if (!active) return
+        if (reason instanceof ApiError && [401, 404].includes(reason.status)) return report(reason)
+        reconnect = window.setTimeout(connect, 1800)
         return
       }
-
-      const response = await runDmRequest(() => gameApi.interactionRoll(credential))
-      if (response) {
-        showRollResult(response.roll)
-        acceptSession(response.session)
-      } else {
-        promptedInteractionKey.current = ''
-        setRollAnimation((current) =>
-          current?.key === preparedRoll.key && !current.result ? null : current,
-        )
+      const ws = new WebSocket(api.socket)
+      socket.current = ws
+      seq.current = 0
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'auth', token: credential.accessToken }))
+        heartbeat = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }))
+        }, 10000)
       }
-    } finally {
-      rollRequestInFlight.current = false
+      ws.onmessage = (message) => {
+        if (!active) return
+        const event: RoomEvent = JSON.parse(message.data)
+        if (event.type === 'room_updated' || event.type === 'world_view') {
+          accept(event.payload)
+          setConnected(true)
+        } else if (event.type === 'position_frame') {
+          const { positions, revision } = event.payload
+          setSnapshot((old) => {
+            if (old?.phase !== 'exploring' || old.revision >= revision) return old
+            // 只有视野中的角色及其顺序都没变，服务端才会发位置帧。
+            const actors = old.actors.map((actor, i) => ({ ...actor, ...positions[i] }))
+            return { ...old, revision, actors }
+          })
+        } else if (event.type === 'action_result' && event.payload.status === 'rejected') {
+          setError(event.payload.reason ?? '该行动已失效。')
+        }
+      }
+      ws.onclose = ({ code }) => {
+        window.clearInterval(heartbeat)
+        if (!active) return
+        setConnected(false)
+        if (code === 4401 || code === 4404) return onExpired(statusMessage(code - 4000))
+        reconnect = window.setTimeout(connect, 1300)
+      }
     }
-  }, [acceptSession, credential, rollAnimation, run, runDmRequest, showRollResult])
+    void connect()
+    return () => {
+      active = false
+      window.clearTimeout(reconnect)
+      window.clearInterval(heartbeat)
+      socket.current?.close()
+    }
+  }, [api, accept, credential.accessToken, onExpired, report])
 
-  const dismissRoll = useCallback(() => setRollAnimation(null), [])
+  const move = useCallback((direction: Direction | 'stop') => {
+    if (socket.current?.readyState === WebSocket.OPEN) {
+      socket.current.send(JSON.stringify({ type: 'move', direction, seq: ++seq.current }))
+    }
+  }, [])
+
+  async function start() {
+    setStarting(true)
+    setError('')
+    try {
+      accept(await api.start())
+    } catch (reason) {
+      report(reason)
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  async function submit(request: Promise<unknown>) {
+    setError('')
+    try {
+      await request
+      return true
+    } catch (reason) {
+      report(reason)
+      return false
+    }
+  }
+
+  function check(receipt: Receipt) {
+    if (receipt.status === 'rejected') throw new Error(receipt.reason ?? '该行动已失效。')
+    return receipt
+  }
+
+  const world = snapshot?.phase !== 'lobby' ? snapshot : undefined
+  const pending = world?.roll
+  const prompt: RollAnimation | null = pending
+    ? {
+        key: pending.roll_request_id,
+        diceType: diceTypeForExpression(pending.expression),
+        expression: pending.expression,
+        phase: 'ready',
+        prompt: pending.purpose,
+      }
+    : null
+  const dismiss = useCallback(() => setThrowing(null), [])
+
+  async function roll() {
+    if (!connected || !prompt || throwing) return
+    const animation: RollAnimation = { ...prompt, phase: 'rolling' }
+    setThrowing(animation)
+    setError('')
+    try {
+      const { dice } = check(await api.roll(prompt.key))
+      setThrowing(dice ? { ...animation, result: dice } : null)
+    } catch (reason) {
+      setThrowing(null)
+      report(reason)
+    }
+  }
 
   return {
-    lobby,
-    session,
-    streamText,
-    rollAnimation,
-    isBusy,
-    isDmThinking,
-    isConnected,
+    snapshot,
+    connected,
+    move,
+    start,
+    starting,
     error,
-    startRoom,
-    sendMessage,
-    submitAction,
-    submitLevelUp,
-    transferItem,
-    prepareFreeRoll,
-    startPreparedRoll,
-    dismissRoll,
+    dismissError: () => setError(''),
+    animation: throwing ?? prompt,
+    roll,
+    dismiss,
+    leave: () => submit(api.leave()),
+    send: (text: string) => submit(api.message(text)),
+    retry: (id: string) => submit(api.retry(id)),
+    act: (action: Action, text?: string) =>
+      submit(api.action(action, world?.combat?.turn_id, text).then(check)),
   }
 }
+
+export type RoomClient = ReturnType<typeof useGameRoom>

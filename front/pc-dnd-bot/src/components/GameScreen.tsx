@@ -1,913 +1,440 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  AbilityId,
-  CharacterView,
-  DiceType,
-  PendingInteraction,
-  RuleActionEntry,
-  RoomCredential,
-  RoomLobbyView,
-  SessionView,
-} from '../types/game'
-import { CharacterAvatar, CharacterCard } from './CharacterCard'
-import { ExplorationPanel, InventoryPanel } from './AdventurePanels'
+import { useEffect, useRef, useState } from 'react'
+import type { RoomClient } from '../hooks/useGameRoom'
+import { useControls } from '../hooks/useControls'
+import type { Action, Actor, Entity, Item, Playing, Position, Prop } from '../types/game'
+import { Board } from './Board'
 
-type DockTab = 'chat' | 'dice' | 'action' | 'party' | 'clues' | 'inventory' | 'explore'
+const tabs = ['附近', '行动', '背包', '角色'] as const
+type Tab = (typeof tabs)[number]
+const abilityNames = {
+  strength: '力量',
+  dexterity: '敏捷',
+  constitution: '体质',
+  intelligence: '智力',
+  wisdom: '感知',
+  charisma: '魅力',
+} as const
 
-type GameScreenProps = {
-  credential: RoomCredential
-  lobby: RoomLobbyView | null
-  session: SessionView | null
-  streamText: string
-  isBusy: boolean
-  isDmThinking: boolean
-  isConnected: boolean
-  error: string
-  onStart: () => Promise<void>
-  onMessage: (content: string) => Promise<boolean>
-  onAction: (action: Record<string, unknown>, content?: string) => Promise<boolean>
-  onLevelUp: (increases: Record<string, number>) => Promise<void>
-  onTransferItem: (itemId: string, targetId: string, quantity: number) => Promise<void>
-  onFreeRoll: (diceType: DiceType) => void
-  onLeave: () => void
+function time(s: number) {
+  return [Math.floor(s / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':')
 }
 
-export function GameScreen(props: GameScreenProps) {
-  if (!props.session) {
-    return <WaitingRoom {...props} />
-  }
-  return <AdventureRoom {...props} session={props.session} />
+function distance(a: Position, b: Position) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y)
 }
 
-function WaitingRoom({
-  credential,
-  lobby,
-  isBusy,
-  isConnected,
-  error,
-  onStart,
-  onLeave,
-}: GameScreenProps) {
-  const currentCharacter =
-    lobby?.members.find((item) => item.user_id === credential.member.user_id)
-      ?.character ?? credential.member.character
-  return (
-    <main className="waiting-screen">
-      <section className="waiting-card">
-        <div className="waiting-heading">
-          <span className="rune-small">D20</span>
-          <div>
-            <p>冒险集结中</p>
-            <h1>房间 {credential.roomCode}</h1>
-          </div>
-          <span className={`connection-pill ${isConnected ? 'connected' : ''}`}>
-            {isConnected ? '已连接' : '重连中'}
-          </span>
-        </div>
-        <button
-          className="copy-code"
-          onClick={() => void navigator.clipboard.writeText(credential.roomCode)}
-          type="button"
-        >
-          复制房间码给同伴
-        </button>
-        <div className="waiting-party">
-          {(lobby?.members ?? [credential.member]).map((member) => {
-            const character = member.character
-            return (
-              <article key={member.user_id}>
-                <CharacterAvatar
-                  name={character?.name ?? member.display_name}
-                  color={character?.color ?? '#c9922a'}
-                  size="large"
-                />
-                <strong>{character?.name ?? '冒险者'}</strong>
-                <span>
-                  {member.display_name}
-                  {member.is_host ? ' · 房主' : ''}
-                </span>
-                <small className={member.is_online ? 'online' : ''}>
-                  {member.is_online ? '已入席' : '等待连接'}
-                </small>
-              </article>
-            )
-          })}
-          {Array.from({
-            length: Math.max(0, (lobby?.max_players ?? 6) - (lobby?.members.length ?? 1)),
-          }).map((_, index) => (
-            <article className="empty-seat" key={`empty-${index}`}>
-              <span>+</span>
-              <strong>空席</strong>
-              <small>等待冒险者</small>
-            </article>
-          ))}
-        </div>
-        <div className="waiting-self">
-          <span>你将扮演</span>
-          <strong>
-            {currentCharacter?.name ?? '冒险者'} ·{' '}
-            {currentCharacter?.char_class ?? '未知职业'}
-          </strong>
-        </div>
-        {error ? <p className="form-error">{error}</p> : null}
-        <div className="waiting-actions">
-          <button className="text-button" onClick={onLeave} type="button">
-            离开房间
-          </button>
-          {credential.member.is_host ? (
-            <button
-              className="primary-cta"
-              disabled={isBusy}
-              onClick={() => void onStart()}
-              type="button"
-            >
-              {isBusy ? '地下城主正在准备…' : '开始冒险'}
-            </button>
-          ) : (
-            <p>等待房主点亮第一盏火把…</p>
-          )}
-        </div>
-      </section>
-    </main>
-  )
+function aimedAt(a: Action, id: string) {
+  return a.target_id === id || a.item_id === id || a.target_ids?.includes(id)
 }
 
-function AdventureRoom({
-  credential,
-  lobby,
-  session,
-  streamText,
-  isBusy,
-  isDmThinking,
-  isConnected,
-  error,
-  onMessage,
-  onAction,
-  onFreeRoll,
-  onLevelUp,
-  onTransferItem,
-  onLeave,
-}: GameScreenProps & { session: SessionView }) {
-  const [activeTab, setActiveTab] = useState<DockTab>('chat')
-  const [input, setInput] = useState('')
-  const [submitted, setSubmitted] = useState<{ content: string; timelineLength: number } | null>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const timelineRef = useRef<HTMLDivElement>(null)
-  const onlineUsers = useMemo(
-    () => new Map((lobby?.members ?? []).map((member) => [member.user_id, member])),
-    [lobby?.members],
-  )
-  const party = useMemo(
-    () =>
-      session.party.map((character) => ({
-        ...character,
-        is_online:
-          onlineUsers.get(character.controller_user_id ?? '')?.is_online ??
-          character.is_online,
-      })),
-    [onlineUsers, session.party],
-  )
-  const me = party.find((character) => character.is_self) ?? party[0]
-  const others = party.filter((character) => !character.is_self)
-  const leftPlayers = others.filter((_, index) => index % 2 === 0)
-  const rightPlayers = others.filter((_, index) => index % 2 === 1)
-  const pending = session.pending_interaction
-  const canSubmitCombatText =
-    pending?.is_yours === true &&
-    pending.interrupt_type === 'declare_action' &&
-    pending.options?.natural_language === true
-  const composerDisabled =
-    isBusy ||
-    !me?.current_hp ||
-    party.some((actor) => actor.pending_ability_points > 0) ||
-    session.session_status === 'finished' ||
-    (Boolean(pending) && !canSubmitCombatText)
-  const needsLevelUp = Boolean(me && me.pending_ability_points >= 2)
+function info(entity: Actor | Item | Prop) {
+  if ('hp' in entity)
+    return (
+      '生命 ' +
+      entity.hp +
+      '/' +
+      entity.max_hp +
+      ' · 护甲 ' +
+      entity.ac +
+      (entity.status.length ? ' · ' + entity.status.join('、') : '')
+    )
+  if ('open' in entity) return (entity.open ? '已打开' : '已关闭') + ' · ' + entity.description
+  return entity.description
+}
 
+function logId(room: Playing) {
+  return room.events.at(-1)?.id + '-' + room.narrations.at(-1)?.event_id
+}
+
+function Journal({ room }: { room: Playing }) {
+  const log = useRef<HTMLDivElement>(null)
+  const following = useRef(true)
+  const latest = logId(room)
   useEffect(() => {
-    timelineRef.current?.scrollTo({
-      top: timelineRef.current.scrollHeight,
-      behavior: 'smooth',
-    })
-  }, [isDmThinking, session.timeline, streamText, submitted])
-
-  useEffect(() => {
-    if (pending?.is_yours && pending.interrupt_type === 'declare_action') {
-      setActiveTab('action')
-    }
-  }, [pending])
-
-  useEffect(() => {
-    if (activeTab === 'clues' && session.clues.length === 0) {
-      setActiveTab('chat')
-    }
-  }, [activeTab, session.clues.length])
-
-  function selectTab(tab: DockTab) {
-    setActiveTab(tab)
-    if (tab === 'chat') {
-      window.setTimeout(() => inputRef.current?.focus(), 50)
-    }
-  }
-
-  async function submitMessage(content: string) {
-    setSubmitted({ content, timelineLength: session.timeline.length })
-    const success = await onMessage(content)
-    if (!success) setSubmitted(null)
-    return success
-  }
-
-  async function submitAction(action: Record<string, unknown>, content?: string) {
-    if (content) setSubmitted({ content, timelineLength: session.timeline.length })
-    const success = await onAction(action)
-    if (content) setSubmitted(null)
-    return success
-  }
-
-  async function send(event: React.FormEvent) {
-    event.preventDefault()
-    const content = input.trim()
-    if (!content || composerDisabled) return
-    setInput('')
-    const success = canSubmitCombatText
-      ? await submitAction({ action_type: 'natural_language', description: content }, content)
-      : await submitMessage(content)
-    if (!success) {
-      setInput(content)
-      setSubmitted(null)
-    }
-  }
-
+    if (log.current && following.current) log.current.scrollTop = log.current.scrollHeight
+  }, [latest])
   return (
-    <main className="game-shell">
-      {needsLevelUp && me ? (
-        <LevelUpDialog character={me} disabled={isBusy} onSubmit={onLevelUp} />
-      ) : null}
-      <header className="game-header">
-        <div className="campaign-title">
-          <span className="sword-mark">⚔</span>
-          <div>
-            <strong>{session.room.campaign_title}</strong>
-            <small>
-              {session.scene.round ? `第 ${session.scene.round} 回合` : '自由探索'} ·{' '}
-              {session.scene.phase}
-            </small>
-          </div>
-        </div>
-        <div className="room-presence">
-          <button
-            onClick={() => void navigator.clipboard.writeText(credential.roomCode)}
-            type="button"
-            title="复制房间码"
-          >
-            房间 {credential.roomCode}
-          </button>
-          <span className={isConnected ? 'connected' : ''}>
-            <i /> {lobby?.members.filter((member) => member.is_online).length ??
-              session.room.online_count}
-            /{session.room.member_count} 人在线
-          </span>
-          <button className="leave-link" onClick={onLeave} type="button">
-            离开
-          </button>
-        </div>
-      </header>
-
-      <div className="game-board">
-        <PlayerRail players={leftPlayers} />
-        <section className="game-center">
-          <div className="scene-banner">
-            <div className="scene-copy">
-              <span>⚔ 地下城主</span>
-              <h1>{session.scene.location}</h1>
-              {session.scene.description ? <p>{session.scene.description}</p> : null}
-            </div>
-            <div className="scene-meta">
-              {session.scene.threat ? <span>威胁 · {session.scene.threat}</span> : null}
-              <span className="ai-badge">✦ AI 驱动</span>
-            </div>
-            {session.enemies.length ? (
-              <div className="enemy-chips">
-                {session.enemies.map((enemy) => (
-                  <span key={enemy.id}>
-                    ☠ {enemy.name} · {enemy.current_hp}/{enemy.max_hp}
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            {session.scene.initiative_order.length > 0 ? (
-              <ol className="initiative-track" aria-label="先攻顺序">
-                {session.scene.initiative_order.map((id) => {
-                  const actor = [...party, ...session.enemies].find((entry) => entry.id === id)
-                  return <li key={id} aria-current={id === session.scene.current_actor_id ? 'step' : undefined}>
-                    {actor?.name ?? '参战者'}{actor?.initiative != null ? ` · ${actor.initiative}` : ''}
-                    {actor && actor.current_hp <= 0 ? '（倒下）' : ''}
-                  </li>
-                })}
-              </ol>
-            ) : null}
-          </div>
-
-          <section className="story-panel">
-            <div className="story-tabs">
-              <strong>冒险记录</strong>
-              <span>{session.timeline.length} 条记录</span>
-            </div>
-            <div className="timeline" ref={timelineRef}>
-              {session.timeline.length === 0 && !streamText && !isDmThinking ? (
-                <div className="empty-story">
-                  <span>✦</span>
-                  <strong>火把刚刚点亮</strong>
-                  <p>地下城主正在翻开冒险的第一页。</p>
-                </div>
-              ) : null}
-              {session.timeline.map((entry) => (
-                <article className={`story-message role-${entry.role}`} key={entry.id}>
-                  <span>
-                    {entry.role === 'dm'
-                      ? '地下城主'
-                      : entry.sender_name ?? (entry.role === 'system' ? '系统' : '冒险者')}
-                  </span>
-                  <p>{entry.content}</p>
-                </article>
-              ))}
-              {submitted && !session.timeline.slice(submitted.timelineLength).some((entry) => entry.content === submitted.content && entry.role === 'player') ? (
-                <article className="story-message role-player" aria-live="polite">
-                  <span>{me?.name ?? '你'} · {isBusy ? '正在提交' : '已提交'}</span>
-                  <p>{submitted.content}</p>
-                </article>
-              ) : null}
-              {streamText ? (
-                <article className="story-message role-dm streaming">
-                  <span>地下城主</span>
-                  <p>{streamText}</p>
-                </article>
-              ) : null}
-              {isDmThinking && !streamText ? (
-                <article className="story-message role-dm dm-thinking-message">
-                  <span>地下城主</span>
-                  <p>
-                    <i className="thinking-dots" aria-hidden="true">
-                      <b />
-                      <b />
-                      <b />
-                    </i>
-                    <ThinkingTime />
-                  </p>
-                </article>
-              ) : null}
-            </div>
-
-            {pending ? <WaitingNotice pending={pending} /> : null}
-            {session.session_status === 'finished' ? (
-              <div className="pending-notice" role="status"><p>本次冒险已结束。可以回看冒险记录，或离开房间开始新的冒险。</p></div>
-            ) : null}
-            <form className="chat-composer" onSubmit={send}>
-              <span>✦</span>
-              <input
-                aria-label="描述你的行动"
-                maxLength={2000}
-                disabled={composerDisabled}
-                onChange={(event) => setInput(event.target.value)}
-                placeholder={
-                  canSubmitCombatText
-                    ? '描述你本回合要执行的战斗行动…'
-                    : pending
-                      ? '当前不是你的行动声明阶段…'
-                    : session.session_status === 'finished'
-                      ? '这场冒险已经落幕'
-                      : '描述你的行动…'
-                }
-                ref={inputRef}
-                value={input}
-              />
-              <button disabled={!input.trim() || composerDisabled} type="submit">
-                发送
-              </button>
-            </form>
-            {error ? <p className="game-error">{error}</p> : null}
-          </section>
-        </section>
-        <PlayerRail players={rightPlayers} />
-      </div>
-
-      {activeTab !== 'chat' && me ? (
-        <CommandDrawer
-          activeTab={activeTab}
-          isBusy={isBusy || !me.current_hp || party.some((actor) => actor.pending_ability_points > 0) || session.session_status === 'finished'}
-          session={session}
-          clues={session.clues}
-          me={me}
-          party={party}
-          pending={pending}
-          worldActions={session.available_actions}
-          onAction={submitAction}
-          onClose={() => setActiveTab('chat')}
-          onFreeRoll={onFreeRoll}
-          onMessage={submitMessage}
-          onTransferItem={onTransferItem}
-        />
-      ) : null}
-
-      {me ? (
-        <BottomDock
-          activeTab={activeTab}
-          me={me}
-          pending={pending}
-          hasClues={session.clues.length > 0}
-          onSelect={selectTab}
-        />
-      ) : null}
-    </main>
-  )
-}
-
-function PlayerRail({ players }: { players: CharacterView[] }) {
-  return (
-    <aside className="player-rail">
-      {players.map((player) => (
-        <CharacterCard character={player} key={player.id} />
-      ))}
-      {players.length === 0 ? (
-        <div className="rail-empty">
-          <span>✦</span>
-          <small>等待同伴</small>
-        </div>
-      ) : null}
-    </aside>
-  )
-}
-
-function WaitingNotice({ pending }: { pending: PendingInteraction }) {
-  return (
-    <div className={`pending-notice ${pending.is_yours ? 'is-yours' : ''}`}>
-      <span>{pending.is_yours ? '轮到你了' : '等待同伴'}</span>
-      <p>
-        {pending.is_yours
-          ? pending.prompt
-          : `正在等待 ${pending.directed_to_name ?? '另一位冒险者'} 回应命运。`}
-      </p>
-    </div>
-  )
-}
-
-function BottomDock({
-  me,
-  activeTab,
-  pending,
-  hasClues,
-  onSelect,
-}: {
-  me: CharacterView
-  activeTab: DockTab
-  pending?: PendingInteraction
-  hasClues: boolean
-  onSelect: (tab: DockTab) => void
-}) {
-  const hpPercent = Math.max(0, (me.current_hp / Math.max(me.max_hp, 1)) * 100)
-  return (
-    <footer
-      className="bottom-dock"
-      style={{ '--character-color': me.color } as React.CSSProperties}
+    <div
+      className="journal"
+      ref={log}
+      role="log"
+      onScroll={(e) => {
+        const el = e.currentTarget
+        following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+      }}
     >
-      <div className="self-summary">
-        <CharacterAvatar name={me.name} color={me.color} size="large" />
-        <div>
-          <strong>{me.name}</strong>
-          <span>
-            Lv.{me.level} {me.char_class}
-          </span>
-          <small>你 · {me.display_name}</small>
-        </div>
-      </div>
-      <div className="self-hp">
-        <span>♥ 生命值</span>
-        <strong>
-          {me.current_hp}<small> / {me.max_hp}</small>
-        </strong>
-        <div className="hp-track">
-          <i style={{ width: `${Math.min(hpPercent, 100)}%` }} />
-        </div>
-      </div>
-      <div className="self-stats">
-        <span><i>◇</i> 护甲 <strong>{me.ac}</strong></span>
-        <span><i>⚡</i> 先攻 <strong>{me.initiative ?? '未掷骰'}</strong></span>
-        <span><i>➤</i> 状态 <strong>{me.current_hp > 0 ? '可行动' : '倒下'}</strong></span>
-      </div>
-      <nav className="dock-menu" aria-label="角色指令台">
-        <DockButton active={activeTab === 'chat'} icon="✦" label="聊天" onClick={() => onSelect('chat')} />
-        <DockButton active={activeTab === 'explore'} icon="⌕" label="探索" onClick={() => onSelect('explore')} />
-        <DockButton active={activeTab === 'inventory'} icon="▣" label="背包" onClick={() => onSelect('inventory')} />
-        <DockButton
-          active={activeTab === 'dice'}
-          badge={pending?.is_yours && pending.interrupt_type !== 'declare_action'}
-          icon="◆"
-          label="掷骰"
-          onClick={() => onSelect('dice')}
-        />
-        <DockButton
-          active={activeTab === 'action'}
-          badge={pending?.is_yours && pending.interrupt_type === 'declare_action'}
-          icon="⚔"
-          label="当前行动"
-          onClick={() => onSelect('action')}
-        />
-        <DockButton active={activeTab === 'party'} icon="♟" label="队伍" onClick={() => onSelect('party')} />
-        {hasClues ? (
-          <DockButton active={activeTab === 'clues'} icon="⌘" label="线索" onClick={() => onSelect('clues')} />
-        ) : null}
-      </nav>
-    </footer>
-  )
-}
-
-function ThinkingTime() {
-  const [seconds, setSeconds] = useState(0)
-  useEffect(() => {
-    const started = Date.now()
-    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
-  return <span role="status">正在裁定行动 · 已等待 {seconds} 秒{seconds >= 30 ? '，请稍候…' : '…'}</span>
-}
-
-function DockButton({
-  active,
-  badge,
-  icon,
-  label,
-  onClick,
-}: {
-  active: boolean
-  badge?: boolean
-  icon: string
-  label: string
-  onClick: () => void
-}) {
-  return (
-    <button className={active ? 'active' : ''} onClick={onClick} type="button">
-      <span>{icon}</span>
-      <small>{label}</small>
-      {badge ? <i /> : null}
-    </button>
-  )
-}
-
-const LEVEL_UP_ABILITIES: Array<{ id: AbilityId; name: string }> = [
-  { id: 'strength', name: '力量' },
-  { id: 'dexterity', name: '敏捷' },
-  { id: 'constitution', name: '体质' },
-  { id: 'intelligence', name: '智力' },
-  { id: 'wisdom', name: '感知' },
-  { id: 'charisma', name: '魅力' },
-]
-
-function LevelUpDialog({
-  character,
-  disabled,
-  onSubmit,
-}: {
-  character: CharacterView
-  disabled: boolean
-  onSubmit: (increases: Record<string, number>) => Promise<void>
-}) {
-  const [first, setFirst] = useState<AbilityId>('strength')
-  const [split, setSplit] = useState(false)
-  const [second, setSecond] = useState<AbilityId>('constitution')
-  const invalid =
-    (character.abilities[first] ?? 10) + (split ? 1 : 2) > 20 ||
-    (split && (first === second || (character.abilities[second] ?? 10) + 1 > 20))
-  return (
-    <div className="level-up-backdrop">
-      <section className="level-up-dialog">
-        <span>LEVEL UP</span>
-        <h2>{character.name} 升至 {character.level} 级</h2>
-        <p>新的能力已经解锁。完成本轮属性提升后，冒险才会继续。</p>
-        <div className="level-up-mode">
-          <button className={!split ? 'active' : ''} onClick={() => setSplit(false)} type="button">一项属性 +2</button>
-          <button className={split ? 'active' : ''} onClick={() => setSplit(true)} type="button">两项属性各 +1</button>
-        </div>
-        <div className="level-up-selects">
-          <label>
-            <span>第一项属性</span>
-            <select value={first} onChange={(event) => setFirst(event.target.value as AbilityId)}>
-              {LEVEL_UP_ABILITIES.map((ability) => (
-                <option key={ability.id} value={ability.id}>{ability.name} · {character.abilities[ability.id] ?? 10}</option>
-              ))}
-            </select>
-          </label>
-          {split ? (
-            <label>
-              <span>第二项属性</span>
-              <select value={second} onChange={(event) => setSecond(event.target.value as AbilityId)}>
-                {LEVEL_UP_ABILITIES.map((ability) => (
-                  <option key={ability.id} value={ability.id}>{ability.name} · {character.abilities[ability.id] ?? 10}</option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-        </div>
-        {invalid ? <p className="form-error">请选择不同属性，且提升后不能超过 20。</p> : null}
-        <button
-          className="primary-cta"
-          disabled={disabled || invalid}
-          onClick={() => void onSubmit(split ? { [first]: 1, [second]: 1 } : { [first]: 2 })}
-          type="button"
-        >
-          {disabled ? '命运正在铭刻…' : '确认属性提升'}
-        </button>
-      </section>
+      {room.events.map((event) => (
+        <article key={event.id}>
+          <time>{time(event.elapsed)}</time>
+          {event.text}
+          {room.narrations
+            .filter((n) => n.event_id === event.id)
+            .map((n) => (
+              <p key={n.event_id}>{n.text}</p>
+            ))}
+        </article>
+      ))}
     </div>
   )
 }
 
-function CommandDrawer({
-  activeTab,
-  clues,
-  me,
-  party,
-  pending,
-  worldActions,
-  isBusy,
-  onClose,
-  onAction,
-  onFreeRoll,
-  session,
-  onMessage,
-  onTransferItem,
-}: {
-  activeTab: DockTab
-  clues: SessionView['clues']
-  me: CharacterView
-  party: CharacterView[]
-  pending?: PendingInteraction
-  worldActions: RuleActionEntry[]
-  isBusy: boolean
-  onClose: () => void
-  onAction: (action: Record<string, unknown>, content?: string) => Promise<boolean>
-  onFreeRoll: (diceType: DiceType) => void
-  session: SessionView
-  onMessage: (content: string) => Promise<boolean>
-  onTransferItem: GameScreenProps['onTransferItem']
-}) {
-  const heading =
-    activeTab === 'dice'
-      ? ['命运之骰', '选择一颗骰子，结果由服务器裁定']
-      : activeTab === 'action'
-        ? ['行动选择', pending?.prompt ?? '现在没有需要声明的行动']
-        : activeTab === 'clues'
-          ? ['线索手记', clues.length ? `已记录 ${clues.length} 条已知线索` : '尚未记录已知线索']
-          : activeTab === 'inventory'
-            ? ['随身背包', '使用消耗品或把物品交给队友']
-            : activeTab === 'explore'
-              ? ['探索现场', session.scene.location]
-              : ['冒险队伍', `${party.length} 名冒险者正在同行`]
+function CharacterSheet({ room }: { room: Playing }) {
+  const { card } = room
   return (
-    <section className="command-drawer" aria-label={heading[0]} onKeyDown={(event) => { if (event.key === 'Escape') onClose() }}>
-      <div className="drawer-heading">
-        <div>
-          <span>{heading[0]}</span>
-          <strong>{heading[1]}</strong>
-        </div>
-        <button onClick={onClose} type="button" aria-label="关闭面板">×</button>
+    <>
+      <h3>{card.name}</h3>
+      <p>
+        等级 {card.level} · {card.race} · {card.char_class}
+      </p>
+      <div className="stats">
+        {Object.entries(abilityNames).map(([key, name]) => (
+          <span key={key}>
+            {name} <b>{card[key as keyof typeof abilityNames]}</b>
+          </span>
+        ))}
       </div>
-      {activeTab === 'dice' ? (
-        <DiceTray
-          disabled={isBusy}
-          onFreeRoll={onFreeRoll}
-        />
-      ) : activeTab === 'action' ? (
-        <ActionPanel
-          disabled={isBusy}
-          pending={pending}
-          worldActions={worldActions}
-          onAction={onAction}
-        />
-      ) : activeTab === 'clues' ? (
-        <CluePanel clues={clues} />
-      ) : activeTab === 'inventory' ? (
+      <p>{card.equipment.join('、')}</p>
+      {!!card.skills.length && <h3>技能</h3>}
+      {card.skills.map((skill) => (
+        <p key={skill.skill_id}>
+          {skill.name} · {skill.charges === null ? '不限次数' : '余 ' + skill.charges + ' 次'}
+          {skill.cooldown_left > 0 && ' · 冷却 ' + skill.cooldown_left + ' 轮'}
+        </p>
+      ))}
+      {room.evidence.length > 0 && (
         <>
-          <InventoryPanel me={me} party={party} disabled={isBusy || session.session_status !== 'awaiting_input'} onTransferItem={onTransferItem} />
-          <ActionPanel disabled={isBusy} pending={pending} worldActions={worldActions} onAction={onAction} itemsOnly />
-        </>
-      ) : activeTab === 'explore' ? (
-        <ExplorationPanel session={session} disabled={isBusy || session.session_status !== 'awaiting_input'} onMessage={onMessage} />
-      ) : (
-        <div className="drawer-party">
-          {party.map((character) => (
-            <CharacterCard character={character} key={character.id} />
+          <h3>调查线索</h3>
+          {room.evidence.map((clue, index) => (
+            <p key={index}>{clue}</p>
           ))}
-        </div>
+        </>
       )}
-      <div className="drawer-owner">当前角色 · {me.name}</div>
+      <h3>冒险队伍</h3>
+      {room.members.map((m) => (
+        <p key={m.user_id}>
+          {m.display_name} · {m.character.char_class}
+          {m.is_host ? ' · 房主' : ''} · {m.is_online ? '在线' : room.outcome ? '离线' : 'AI 托管'}
+        </p>
+      ))}
+    </>
+  )
+}
+
+function AiErrors({ room, client }: { room: Playing; client: RoomClient }) {
+  if (!room.ai_errors.length) return null
+  return (
+    <section className="ai-errors" aria-label="AI 请求失败">
+      {room.ai_errors.map((err) => (
+        <div key={err.request_id}>
+          <span>{err.message}</span>
+          <button
+            className="bare"
+            disabled={!client.connected}
+            onClick={() => void client.retry(err.request_id)}
+          >
+            重试
+          </button>
+        </div>
+      ))}
     </section>
   )
 }
 
-function CluePanel({ clues }: { clues: SessionView['clues'] }) {
-  if (clues.length === 0) {
-    return <p className="drawer-empty">尚未发现线索。继续观察、交谈或调查，重要发现会记录在这里。</p>
-  }
-  return (
-    <ol className="clue-list">
-      {clues.map((clue, index) => (
-        <li key={clue.id}>
-          <span>{String(index + 1).padStart(2, '0')}</span>
-          <p>{clue.text}</p>
-        </li>
-      ))}
-    </ol>
-  )
-}
-
-function DiceTray({
-  disabled,
-  onFreeRoll,
+export function GameScreen({
+  room,
+  client,
+  onPause,
+  onClose,
 }: {
-  disabled: boolean
-  onFreeRoll: (diceType: DiceType) => void
+  room: Playing
+  client: RoomClient
+  onPause: () => void
+  onClose: () => void
 }) {
-  const dice: DiceType[] = ['d4', 'd6', 'd8', 'd10', 'd12', 'd20']
-  return (
-    <div className="dice-tray">
-      <div className="free-dice">
-        <p>自由投掷 · 结果会展示给房间内所有同伴</p>
-        <div>
-          {dice.map((type) => (
-            <button
-              disabled={disabled}
-              key={type}
-              onClick={() => onFreeRoll(type)}
-              type="button"
-            >
-              {type.toUpperCase()}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
+  const [tab, setTab] = useState<Tab>('附近')
+  const [selected, setSelected] = useState('')
+  const [content, setContent] = useState('')
+  const [talkTo, setTalkTo] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  const choices = useRef<HTMLElement>(null)
+  const { actors, actions, combat, card, actor_id: aid } = room
+  const me = actors.find((a) => a.id === aid)
+  const visible = [...room.items, ...actors, ...room.map.props]
+  const nearby = me ? visible.filter((e) => e.id !== aid && distance(e, me) <= 1) : []
+  const target = [...visible, ...room.inventory].find((e) => e.id === selected)
+  const options = actions.filter((a) => a.kind !== 'move' && a.kind !== 'end_turn')
+  const context = target ? options.filter((a) => aimedAt(a, target.id)) : []
+  const say = options.find((a) => a.kind === 'say' && a.target_id === talkTo)
+  const current = actors.find((a) => a.id === combat?.current)
+  const canPlay = client.connected && !client.animation
+  const turnEnd = actions.find((a) => a.kind === 'end_turn')
+  const look = actions.find((a) => a.kind === 'look')
+  const away = room.members.filter((m) => !m.is_online)
+  const section = !me ? '已撤离' : me.x <= 15 ? '大厅' : me.y <= 6 ? '厨房' : '储藏室'
+  const combatants = combat?.order.map((id) => actors.find((a) => a.id === id)!)
+  const duplicateNames = [...room.items, ...room.inventory, ...room.map.props, ...actors].sort((a, b) =>
+    a.id.localeCompare(b.id),
   )
-}
 
-function ActionPanel({
-  pending,
-  worldActions,
-  disabled,
-  onAction,
-  itemsOnly = false,
-}: {
-  pending?: PendingInteraction
-  worldActions: RuleActionEntry[]
-  disabled: boolean
-  onAction: (action: Record<string, unknown>, content?: string) => Promise<boolean>
-  itemsOnly?: boolean
-}) {
-  const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
-  const [selectedTargetIds, setSelectedTargetIds] = useState<string[]>([])
-  const isCombatTurn = pending?.is_yours && pending.interrupt_type === 'declare_action'
-  if (pending && !isCombatTurn) {
-    return <p className="drawer-empty">请先完成当前检定。</p>
+  function show(next: Tab) {
+    setTab(next)
+    setSelected('')
   }
-  const options = isCombatTurn
-    ? pending.options
-    : { rule_actions: worldActions }
-  const ruleActions = (options?.rule_actions ?? []).filter(
-    (action) => (!itemsOnly || action.source_kind === 'item') && (action.enabled || action.source_kind === 'skill'),
-  )
-  const selectedAction = ruleActions.find(
-    (action) => action.enabled && action.action_id === selectedActionId,
-  )
-  if (selectedAction) {
-    return (
-      <div className="skill-target-panel">
-        <button className="text-button" onClick={() => { setSelectedActionId(null); setSelectedTargetIds([]) }} type="button">← 返回行动</button>
-        <div className="skill-target-heading">
-          <span>✦</span>
-          <div>
-            <strong>{selectedAction.name}</strong>
-            <small>{selectedAction.source_kind === 'item' ? '消耗物品' : selectedAction.source_kind === 'skill' ? '角色技能' : '场景行动'}</small>
-          </div>
-        </div>
-        <p>
-          {selectedAction.description || '选择目标后提交规则行动。'}
-        </p>
-        <div className="skill-target-grid">
-          {(selectedAction.targets ?? []).map((target) => (
-            <button
-              className={selectedTargetIds.includes(target.id) ? 'selected' : ''}
-              disabled={disabled}
-              key={target.id}
-              onClick={() => setSelectedTargetIds((previous) => {
-                const current = previous.filter((id) => selectedAction.targets.some((entry) => entry.id === id))
-                if (current.includes(target.id)) {
-                  return current.filter((id) => id !== target.id)
-                }
-                if ((selectedAction.max_targets ?? 20) === 1) return [target.id]
-                if (current.length >= (selectedAction.max_targets ?? 20)) return current
-                return [...current, target.id]
-              })}
-              type="button"
-            >
-              <strong>{target.name}</strong>
-              <small>
-                {target.faction === 'player' ? '友方' : '敌方'}{target.zone ? ` · ${target.zone}` : ''}
-                {target.life_state !== 'alive' ? ' · 已倒地' : ''}
-              </small>
-            </button>
-          ))}
-        </div>
-        <button
-          className="primary-cta"
-          disabled={
-            disabled ||
-            !selectedAction.enabled ||
-            selectedTargetIds.length < (selectedAction.min_targets ?? 0) ||
-            selectedTargetIds.length > (selectedAction.max_targets ?? 20)
-            || selectedTargetIds.some((id) => !selectedAction.targets.some((target) => target.id === id))
-          }
-          onClick={async () => {
-            const success = await onAction({
-              action_type: 'rule_action',
-              action_id: selectedAction.action_id,
-              target_ids: selectedTargetIds,
-            }, `${selectedAction.name} → ${selectedAction.targets.filter((target) => selectedTargetIds.includes(target.id)).map((target) => target.name).join('、')}`)
-            if (success) {
-              setSelectedActionId(null)
-              setSelectedTargetIds([])
-            }
-          }}
-          type="button"
-        >
-          确认使用 · {selectedTargetIds.length} 个目标
-        </button>
-      </div>
+  function select(id: string) {
+    setSelected(id)
+    setTab(room.inventory.some((i) => i.id === id) ? '背包' : '附近')
+  }
+  function interact() {
+    const focus = context.length ? target : nearby.length === 1 ? nearby[0] : undefined
+    if (focus) {
+      select(focus.id)
+      const applicable = options.filter((a) => aimedAt(a, focus.id))
+      if (applicable.length === 1 && ['open', 'take'].includes(applicable[0].kind)) {
+        void client.act(applicable[0])
+        return
+      }
+    } else show('附近')
+    requestAnimationFrame(() =>
+      choices.current?.querySelector<HTMLButtonElement>('.object,.verbs button')?.focus(),
     )
   }
-  return (
-    <div>
-      <p className="action-budget">
-        {isCombatTurn ? `${options?.attack_only ? '额外攻击阶段' : '本回合剩余行动'} · ${options?.actions_remaining ?? 1}` : itemsOnly ? '可用物品' : '探索阶段 · 可用规则行动'}
-      </p>
-      <div className="action-grid">
-      {(!itemsOnly ? options?.attack ?? [] : []).flatMap((attack) =>
-        (attack.targets ?? []).map((target) => (
-          <button
-            disabled={disabled}
-            key={`${attack.attack_name}-${target.id}`}
-            onClick={() =>
-              void onAction({
-                action_type: 'attack',
-                attack_name: attack.attack_name,
-                target_id: target.id,
-              }, `使用${attack.attack_name}攻击${target.name}`)
-            }
-            type="button"
-          >
-            <span>⚔</span>
-            <strong>{attack.attack_name}</strong>
-            <small>攻击 {target.name}</small>
-          </button>
-        )),
-      )}
-      {(!itemsOnly ? options?.move ?? [] : []).map((move) => (
+  useControls(room, client, (key) => {
+    if (key === 'KeyE') interact()
+    if (key === 'KeyB') show(tab === '背包' ? '附近' : '背包')
+    if (key === 'Space' && look) void client.act(look)
+    if (key === 'Escape') {
+      setTalkTo('')
+      show('附近')
+    }
+  })
+
+  // 相同名称的杯子需要独立可见的标记，保证操作与选中实例对应。
+  function mark(entity: Entity) {
+    const matches = duplicateNames.filter((o) => o.name === entity.name)
+    return matches.length > 1 ? ' 〔' + (matches.findIndex((o) => o.id === entity.id) + 1) + '〕' : ''
+  }
+
+  function actionButtons(list: Action[]) {
+    return list.map((a) => {
+      const what = duplicateNames.find((e) => e.id === a.item_id)
+      const whom = duplicateNames.find((e) => e.id === a.target_id)
+      return (
         <button
-          disabled={disabled}
-          key={move.target_zone}
-          onClick={() =>
-            void onAction({ action_type: 'move', target_zone: move.target_zone }, `移动至${move.target_zone}`)
+          key={JSON.stringify(a)}
+          disabled={!canPlay}
+          className={
+            a.kind === 'attack' || a.action_id === 'surrender' || a.action_id === 'leave_scene'
+              ? 'risk'
+              : ''
           }
-          type="button"
+          onClick={() => {
+            if (a.kind === 'say' && a.target_id) {
+              setTalkTo(a.target_id)
+              input.current?.focus()
+            } else void client.act(a)
+          }}
         >
-          <span>➤</span>
-          <strong>移动</strong>
-          <small>前往 {move.target_zone}</small>
+          {a.kind === 'pour' && what && whom
+            ? '将' + what.name + mark(what) + '倒入' + whom.name + mark(whom)
+            : a.label + (what ? mark(what) : '') + (whom ? mark(whom) : '')}
         </button>
-      ))}
-      {ruleActions.map((action) => (
+      )
+    })
+  }
+
+  async function send(event: React.FormEvent) {
+    event.preventDefault()
+    if (!content.trim() || !canPlay || (talkTo && !say)) return
+    const ok = say ? await client.act(say, content.trim()) : await client.send(content.trim())
+    if (ok) {
+      setContent('')
+      setTalkTo('')
+      input.current?.blur()
+    }
+  }
+
+  return (
+    <main className="game">
+      <header className="hud">
+        <button className="identity bare" onClick={() => show('角色')}>
+          <img width="32" alt="" src="/favicon.svg" />
+          <b>{card.name}</b>
+          <small>{card.char_class}</small>
+        </button>
+        <div className="life">
+          <span>
+            生命 {card.current_hp} / {card.max_hp}
+            {card.temporary_hp > 0 && ' +' + card.temporary_hp}
+          </span>
+          <meter value={card.current_hp} max={card.max_hp} />
+        </div>
+        <div>护甲 {card.ac}</div>
+        <div className="health">{me?.status.join(' · ')}</div>
+        <div className="clock">
+          巡夜人抵达　<b>{time(720 - room.elapsed)}</b>
+        </div>
+        <button className="bare" onClick={() => show('角色')} title="查看队伍">
+          房间 {room.room_code}　{room.members.length} 人
+          {away.length > 0 && !room.outcome && ' · ' + away.length + ' 人托管'}
+        </button>
+        {room.outcome ? (
+          <button onClick={onClose}>返回首页</button>
+        ) : (
+          <button onClick={onPause} title="保留本局。仍有同伴在线时，AI 会完全自主接管你的角色。">
+            暂离
+          </button>
+        )}
+      </header>
+      <section className="stage">
+        <Board world={room} selected={selected} onSelect={select} />
+        {!combat && <div className="place">雪夜酒馆　·　{section}</div>}
+        {combat && (
+          <section className="battle">
+            <strong>第 {combat.round} 轮</strong>
+            <div>
+              {combatants?.map((a) => (
+                <span
+                  key={a.id}
+                  className={
+                    a.id === current?.id ? 'now' : combat.opponents.includes(a.id) ? 'enemy' : ''
+                  }
+                >
+                  {a.name} {combat.initiative[a.id]}
+                </span>
+              ))}
+            </div>
+            <div>{current ? current.name + ' 行动' : '视野外的回合'}</div>
+            {current?.id === aid && (
+              <div>
+                移动 {combat.moves} · 行动 {combat.actions}
+                {combat.extra_attacks > 0 && ' · 追击 ' + combat.extra_attacks}
+              </div>
+            )}
+            {turnEnd && (
+              <button className="gold" onClick={() => void client.act(turnEnd)} disabled={!canPlay}>
+                结束回合
+              </button>
+            )}
+          </section>
+        )}
+        {room.outcome && (
+          <section className="panel ending">
+            <div className="eyebrow">雪夜酒馆</div>
+            <h2>冒险落幕</h2>
+            <p>{room.outcome}</p>
+            <small>本局用时 {time(room.elapsed)} · 可在见闻中回看经历</small>
+            <button className="gold" onClick={onClose}>
+              返回首页
+            </button>
+          </section>
+        )}
+      </section>
+      <nav className="controls">
+        <span>
+          <kbd>W A S D</kbd>
+          {combat ? '逐格移动' : '移动'}
+        </span>
+        <button className="bare" disabled={!canPlay || !!room.outcome} onClick={interact}>
+          <kbd>E</kbd>互动
+        </button>
         <button
-          disabled={disabled || !action.enabled}
-          key={action.action_id}
-          onClick={() => { setSelectedActionId(action.action_id); setSelectedTargetIds([]) }}
-          type="button"
+          className="bare"
+          disabled={!look || !canPlay}
+          onClick={() => look && void client.act(look)}
         >
-          <span>{action.source_kind === 'item' ? '✚' : action.source_kind === 'skill' ? '✦' : '✧'}</span>
-          <strong>{action.name}</strong>
-          <small>{action.enabled ? action.description : action.unavailable_reason}</small>
+          <kbd>空格</kbd>观察
         </button>
-      ))}
-      {!itemsOnly && options?.pass ? (
-        <button
-          className="pass-action"
-          disabled={disabled}
-          onClick={() => void onAction({ action_type: 'pass' }, '结束回合')}
-          type="button"
-        >
-          <span>—</span>
-          <strong>结束回合</strong>
-          <small>暂不行动</small>
+        <button className="bare" onClick={() => show('背包')}>
+          <kbd>B</kbd>背包
         </button>
-      ) : null}
-      </div>
-    </div>
+        <small>点击地图选择目标</small>
+      </nav>
+      <aside>
+        <nav className="tabs">
+          {tabs.map((name) => (
+            <button key={name} aria-pressed={tab === name} onClick={() => show(name)}>
+              {name}
+            </button>
+          ))}
+        </nav>
+        <section className="choices" key={tab + selected} ref={choices}>
+          {target ? (
+            <>
+              <header>
+                <h3>
+                  {target.name}
+                  {mark(target)}
+                </h3>
+                <button className="bare" onClick={() => setSelected('')}>
+                  返回{tab}
+                </button>
+              </header>
+              <p>{info(target)}</p>
+              {'x' in target && me && <small>距离 {distance(target, me)} 格</small>}
+              <div className="verbs">{actionButtons(context)}</div>
+              {!context.length && <small>此刻无法对目标执行动作。</small>}
+            </>
+          ) : tab === '角色' ? (
+            <CharacterSheet room={room} />
+          ) : tab === '行动' ? (
+            <>
+              <h3>可用行动</h3>
+              <div className="verbs">{actionButtons(options)}</div>
+              {!options.length && <p>当前没有可执行的行动。</p>}
+            </>
+          ) : (
+            <>
+              <h3>{tab === '背包' ? '随身物品' : '触手可及'}</h3>
+              {(tab === '背包' ? room.inventory : nearby).map((e) => (
+                <button key={e.id} className="object" onClick={() => select(e.id)}>
+                  {e.name}
+                  {mark(e)}
+                  {'quantity' in e && e.quantity > 1 ? ' ×' + e.quantity : ''}
+                  <small>{info(e)}</small>
+                </button>
+              ))}
+              {tab === '背包' && !room.inventory.length && <p>背包空空如也。</p>}
+              {tab === '附近' && !nearby.length && <p>靠近物品和人物，或点击地图查看详情。</p>}
+            </>
+          )}
+        </section>
+        <h3 className="log-title">我的见闻</h3>
+        <Journal room={room} />
+        <AiErrors room={room} client={client} />
+        {!room.outcome && (
+          <form onSubmit={send} className="prompt">
+            {talkTo && (
+              <button type="button" className="bare" onClick={() => setTalkTo('')}>
+                {say?.label ?? '已无法交谈'} · 取消
+              </button>
+            )}
+            <div>
+              <input
+                ref={input}
+                value={content}
+                maxLength={talkTo ? 500 : 2000}
+                onChange={(e) => setContent(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.code === 'Escape') {
+                    setTalkTo('')
+                    input.current?.blur()
+                  }
+                }}
+                placeholder={
+                  talkTo ? '说些什么…' : room.thinking ? 'AI 正在理解你的意图…' : '我想做点什么…'
+                }
+                aria-label={talkTo ? '交谈内容' : '自由行动'}
+              />
+              <button
+                className="gold"
+                disabled={!canPlay || (!say && room.thinking) || !content.trim() || (!!talkTo && !say)}
+              >
+                发送
+              </button>
+            </div>
+          </form>
+        )}
+      </aside>
+    </main>
   )
 }
