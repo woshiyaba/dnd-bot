@@ -1,4 +1,0 @@
-{
-  "desc": "D&D 跑团小程序页面索引",
-  "rules": [{ "action": "allow", "page": "*" }]
-}
